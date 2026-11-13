@@ -26,7 +26,9 @@ busbar-contract = { workspace = true }
 # host restores a quarantined instance only if re-pushing its checkpoint reproduces the checkpoint
 # byte for byte, so parsing must invert the shortest float text serde_json writes (the default
 # parser can be off by one ULP, e.g. `1e-30`). Feature unification enables it for the SDK's parse.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# `raw_value` (already on in the contract's closure): the classifier's probability map is read in
+# place against the tiers rather than into an owned map.
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 # The plugin's log: `tracing` events are captured by the SDK into the plugin's own log file (a
 # configure NACK's reason).
 tracing = { workspace = true }
