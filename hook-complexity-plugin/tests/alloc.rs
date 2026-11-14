@@ -517,6 +517,20 @@ mod small_stack {
             .success()
     }
 
+    /// 64 nested 1 KiB frames (64 KiB of stack, no single large local): each level keeps its
+    /// own array live across the call below it.
+    #[inline(never)]
+    fn grow_frames(depth: usize) -> u8 {
+        let frame = std::hint::black_box([depth as u8; 1024]);
+        let below = if depth == 0 {
+            0
+        } else {
+            grow_frames(depth - 1)
+        };
+        std::hint::black_box(&frame);
+        below.wrapping_add(frame[0])
+    }
+
     /// The canary: a 64 KiB stack frame on the same `STACK`. Must abort.
     #[test]
     #[ignore = "re-executed by small_stack::canary_overflows; aborts the process by design"]
@@ -524,8 +538,7 @@ mod small_stack {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn(|| {
-                let room = std::hint::black_box([0u8; 65_536]);
-                std::hint::black_box(&room);
+                std::hint::black_box(grow_frames(64));
             })
             .expect("spawn the canary")
             .join()
