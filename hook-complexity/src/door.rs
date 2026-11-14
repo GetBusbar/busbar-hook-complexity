@@ -33,33 +33,79 @@ const STATEMENT: Statement = Statement {
     rewrites_len: REWRITES.len(),
     mark_words: MARKS.as_ptr(),
     mark_words_len: MARKS.len(),
-    ..statement_with_tail(statement(NAME, env!("CARGO_PKG_VERSION"), 64), TAIL)
+    ..statement_with_tail(
+        statement(NAME, env!("CARGO_PKG_VERSION"), MAX_INFLIGHT as u32),
+        TAIL,
+    )
 };
+/// The calls the host may have in flight on one instance at once (the Statement's `max_inflight`).
+const MAX_INFLIGHT: usize = 64;
+/// The room the host writes the classifier's answer into. `hook_child` has no short-buffer answer,
+/// so the room holds the largest answer the host may write.
+const CHILD_OUT_BYTES: usize = 65_536;
 struct Complexity {
     config: Arc<Config>,
     checkpoint: Mutex<(u64, u64)>,
+    child_out: ChildOut,
+}
+/// The instance's child-answer rooms, one per concurrent poll, allocated (zeroed) once each and
+/// reused: never per call, never re-zeroed. Only `&room[..len]` the host reported is ever read, and
+/// the classifier answer is not a credential. Dropped with the instance.
+struct ChildOut {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+impl ChildOut {
+    fn new() -> Self {
+        Self {
+            free: Mutex::new(Vec::with_capacity(MAX_INFLIGHT)),
+        }
+    }
+    /// A room for one poll; it goes back when the guard drops, on every exit. The lock is held
+    /// only for the `pop`, never across the child crossing.
+    fn take(&self) -> Room<'_> {
+        let held = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Room {
+            pool: self,
+            room: Some(held.unwrap_or_else(grow_child_out)),
+        }
+    }
+}
+/// A new room: at most once per concurrent slot over the instance's life.
+#[cold]
+fn grow_child_out() -> Vec<u8> {
+    vec![0; CHILD_OUT_BYTES]
+}
+/// One poll's room, lent from [`ChildOut`].
+struct Room<'a> {
+    pool: &'a ChildOut,
+    room: Option<Vec<u8>>,
+}
+impl std::ops::Deref for Room<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.room.as_deref().expect("a lent room")
+    }
+}
+impl std::ops::DerefMut for Room<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.room.as_deref_mut().expect("a lent room")
+    }
+}
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        if let Some(room) = self.room.take() {
+            self.pool
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(room);
+        }
+    }
 }
 struct Invocation {
     config: Arc<Config>,
     payload: Result<Vec<u8>, &'static str>,
     answer: Option<Result<String, &'static str>>,
-}
-impl Invocation {
-    fn new(config: &Arc<Config>, view: &Decoded<'_>) -> Self {
-        let mut invocation = Self {
-            config: Arc::clone(config),
-            payload: Ok(Vec::new()),
-            answer: None,
-        };
-        let refusal = match &mut invocation.payload {
-            Ok(buf) => routing::payload_into(view, config, buf).err(),
-            Err(_) => None,
-        };
-        if let Some(reason) = refusal {
-            invocation.payload = Err(reason);
-        }
-        invocation
-    }
 }
 fn abstain(reason: &'static str) -> Poll<Verdict> {
     tracing::debug!(reason, "complexity abstained");
@@ -67,9 +113,13 @@ fn abstain(reason: &'static str) -> Poll<Verdict> {
 }
 impl Hook for Complexity {
     fn decide(&self, view: &Decoded<'_>, op: &Op<'_, HookKind>) -> Poll<Verdict> {
-        let Ok(invocation) =
-            op.context(|| Arc::new(Mutex::new(Invocation::new(&self.config, view))))
-        else {
+        let Ok(invocation) = op.context(|| {
+            Arc::new(Mutex::new(Invocation {
+                config: Arc::clone(&self.config),
+                payload: routing::payload(view, &self.config),
+                answer: None,
+            }))
+        }) else {
             return abstain("invocation_context_unavailable");
         };
         let mut invocation = invocation.lock().unwrap_or_else(|e| e.into_inner());
@@ -81,7 +131,8 @@ impl Hook for Complexity {
             let Some(services) = op.host().and_then(|host| host.services()) else {
                 return abstain("child_service_unavailable");
             };
-            let mut output = vec![0; 65_536];
+            // This poll's room from the instance pool; back in the pool on every exit below.
+            let mut output = self.child_out.take();
             // Same ticket, sequence and owned payload on every poll. Host memoization also
             // survives subsequent routing/failover invocations of this hook.
             let handle = CompletionHandle {
@@ -147,7 +198,52 @@ impl HookOpen for Open {
         Ok(Box::new(Complexity {
             config: Arc::new(Config::parse(settings)?),
             checkpoint: Mutex::new((0, 0)),
+            child_out: ChildOut::new(),
         }))
     }
 }
 busbar_contract::hook_door! {open:Open,statement:STATEMENT,}
+
+#[cfg(test)]
+mod child_out_tests {
+    use super::*;
+
+    fn free(pool: &ChildOut) -> usize {
+        pool.free.lock().unwrap().len()
+    }
+
+    // The pool type only: a re-zero added at the door's call site would not turn this red.
+    #[test]
+    fn a_returned_room_is_reused_as_left_and_never_re_zeroed() {
+        let pool = ChildOut::new();
+        let first = {
+            let mut room = pool.take();
+            assert_eq!(room.len(), CHILD_OUT_BYTES);
+            assert!(room.iter().all(|b| *b == 0), "a new room is zeroed once");
+            room.fill(0xA5);
+            room.as_ptr()
+        };
+        assert_eq!(free(&pool), 1);
+        let room = pool.take();
+        assert_eq!(room.as_ptr(), first, "the same room comes back");
+        assert!(room.iter().all(|b| *b == 0xA5), "and it is not re-zeroed");
+    }
+
+    #[test]
+    fn overlapping_polls_get_distinct_rooms_and_every_exit_returns_them() {
+        let pool = ChildOut::new();
+        {
+            let a = pool.take();
+            let b = pool.take();
+            assert_ne!(a.as_ptr(), b.as_ptr());
+            assert_eq!(free(&pool), 0);
+        }
+        assert_eq!(free(&pool), 2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _room = pool.take();
+            panic!("a poll panics while holding its room");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(free(&pool), 2, "the panicking poll's room came back");
+    }
+}
