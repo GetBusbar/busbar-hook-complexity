@@ -34,11 +34,18 @@ const STATEMENT: Statement = Statement {
 };
 struct Complexity {
     config: Arc<Config>,
+    /// The payload's fixed tail (model, tiers, version), serialised once:
+    /// settings are immutable per instance.
+    tail: Result<Arc<[u8]>, &'static str>,
     checkpoint: Mutex<(u64, u64)>,
 }
+/// The child's answer buffer size.
+const OUTPUT_BYTES: usize = 65_536;
 struct Invocation {
     config: Arc<Config>,
     payload: Result<Vec<u8>, &'static str>,
+    /// One answer buffer for the invocation, reused by every poll.
+    output: Vec<u8>,
     answer: Option<Result<String, &'static str>>,
 }
 fn abstain(reason: &'static str) -> Poll<Verdict> {
@@ -50,13 +57,18 @@ impl Hook for Complexity {
         let Ok(invocation) = op.context(|| {
             Arc::new(Mutex::new(Invocation {
                 config: self.config.clone(),
-                payload: routing::payload(view, &self.config),
+                payload: self
+                    .tail
+                    .clone()
+                    .and_then(|tail| routing::payload(view, &self.config, &tail)),
+                output: Vec::new(),
                 answer: None,
             }))
         }) else {
             return abstain("invocation_context_unavailable");
         };
-        let mut invocation = invocation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = invocation.lock().unwrap_or_else(|e| e.into_inner());
+        let invocation = &mut *guard;
         if invocation.answer.is_none() {
             let bytes = match &invocation.payload {
                 Ok(bytes) => bytes,
@@ -65,7 +77,10 @@ impl Hook for Complexity {
             let Some(services) = op.host().and_then(|host| host.services()) else {
                 return abstain("child_service_unavailable");
             };
-            let mut output = vec![0; 65_536];
+            if invocation.output.is_empty() {
+                invocation.output = vec![0; OUTPUT_BYTES];
+            }
+            let output = &mut invocation.output;
             // Same ticket, sequence and owned payload on every poll. Host memoization also
             // survives subsequent routing/failover invocations of this hook.
             let handle = CompletionHandle {
@@ -73,7 +88,7 @@ impl Hook for Complexity {
                 seq: 0,
                 _reserved: 0,
             };
-            let result = match services.hook_child(handle, bytes, &mut output) {
+            let result = match services.hook_child(handle, bytes, output) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok((200, bytes))) => routing::classify(bytes, &invocation.config),
                 Poll::Ready(Ok(_)) => Err("classifier_unavailable"),
@@ -136,8 +151,11 @@ impl Complexity {
 pub struct Open;
 impl HookOpen for Open {
     fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
+        let config = Config::parse(settings)?;
+        let tail = routing::payload_tail(&config).map(Arc::from);
         Ok(Box::new(Complexity {
-            config: Arc::new(Config::parse(settings)?),
+            config: Arc::new(config),
+            tail,
             checkpoint: Mutex::new((0, 0)),
         }))
     }

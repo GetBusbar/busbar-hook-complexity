@@ -16,7 +16,29 @@ struct Classification {
     source: String,
     schema: String,
 }
-pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+/// The serialised part of every payload that is fixed for an instance: the
+/// classifier model, the tiers and the version, written after the messages
+/// (`serde_json` writes object keys in sorted order: messages, model, tiers,
+/// version). Built once at open; settings are immutable per instance.
+pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    let tiers: Vec<_> = cfg
+        .tiers
+        .iter()
+        .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
+        .collect();
+    let mut tail =
+        serde_json::to_vec(&json!({"version":1,"model":cfg.classifier_model,"tiers":tiers}))
+            .map_err(|_| "input_encoding_failed")?;
+    // `{"model":...}` becomes `,"model":...}` after the messages array.
+    *tail.first_mut().ok_or("input_encoding_failed")? = b',';
+    Ok(tail)
+}
+
+pub(crate) fn payload(
+    view: &Decoded<'_>,
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     if view.has_tools {
         return Err("unsupported_tool_projection");
     }
@@ -41,19 +63,21 @@ pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'sta
     {
         return Err("unsupported_message_projection");
     }
-    let messages: Vec<_> = selected
-        .iter()
-        .map(|(role, text)| json!({"role":role,"text":text}))
-        .collect();
-    let tiers: Vec<_> = cfg
-        .tiers
-        .iter()
-        .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-        .collect();
-    let bytes = serde_json::to_vec(
-        &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
-    )
-    .map_err(|_| "input_encoding_failed")?;
+    let estimate: usize = selected.iter().map(|(r, t)| r.len() + t.len() + 20).sum();
+    let mut bytes = Vec::with_capacity(16 + estimate + estimate / 8 + tail.len());
+    bytes.extend_from_slice(br#"{"messages":["#);
+    for (n, (role, text)) in selected.iter().enumerate() {
+        if n > 0 {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(br#"{"role":"#);
+        serde_json::to_writer(&mut bytes, &**role).map_err(|_| "input_encoding_failed")?;
+        bytes.extend_from_slice(br#","text":"#);
+        serde_json::to_writer(&mut bytes, &**text).map_err(|_| "input_encoding_failed")?;
+        bytes.push(b'}');
+    }
+    bytes.push(b']');
+    bytes.extend_from_slice(tail);
     if bytes.len() > cfg.max_input_bytes {
         return Err("input_byte_limit");
     }
@@ -217,7 +241,7 @@ mod projection_tests {
     fn classification_window_is_latest_user_and_bounded_history() {
         let cfg = config();
         let view = view();
-        let bytes = payload(&view, &cfg).unwrap();
+        let bytes = payload(&view, &cfg, &payload_tail(&cfg).unwrap()).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             value["messages"],
@@ -230,16 +254,28 @@ mod projection_tests {
         let cfg = config();
         let mut v = view();
         v.prompt = None;
-        assert_eq!(payload(&v, &cfg), Err("prompt_not_granted"));
+        assert_eq!(
+            payload(&v, &cfg, &payload_tail(&cfg).unwrap()),
+            Err("prompt_not_granted")
+        );
         let mut v = view();
         v.signals = SignalBag::new();
-        assert_eq!(payload(&v, &cfg), Err("incomplete_text_projection"));
+        assert_eq!(
+            payload(&v, &cfg, &payload_tail(&cfg).unwrap()),
+            Err("incomplete_text_projection")
+        );
         let mut v = view();
         v.has_tools = true;
-        assert_eq!(payload(&v, &cfg), Err("unsupported_tool_projection"));
+        assert_eq!(
+            payload(&v, &cfg, &payload_tail(&cfg).unwrap()),
+            Err("unsupported_tool_projection")
+        );
         let mut v = view();
         v.prompt.as_mut().unwrap().messages[2].1 = "a".repeat(65_536).into();
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
+        assert_eq!(
+            payload(&v, &cfg, &payload_tail(&cfg).unwrap()),
+            Err("input_byte_limit")
+        );
     }
     #[test]
     fn classification_preference_never_invents_a_candidate() {
@@ -366,15 +402,19 @@ mod payload_cost_tests {
     #[test]
     fn complexity_payload_bytes_are_unchanged() {
         let (cfg, view) = (many_tiers(), view());
-        assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
+        assert_eq!(
+            payload(&view, &cfg, &payload_tail(&cfg).unwrap()).unwrap(),
+            reference(&view, &cfg)
+        );
     }
 
     #[test]
     fn complexity_payload_does_not_rebuild_tiers_per_request() {
         let (cfg, view) = (many_tiers(), view());
-        let _ = payload(&view, &cfg).unwrap();
+        let tail = payload_tail(&cfg).unwrap();
+        let _ = payload(&view, &cfg, &tail).unwrap();
         let n = allocations(|| {
-            let _ = payload(&view, &cfg).unwrap();
+            let _ = payload(&view, &cfg, &tail).unwrap();
         });
         assert!(
             n <= 8,
