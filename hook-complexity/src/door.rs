@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::{config::Config, routing, ALIAS, NAME};
+use crate::{
+    config::{Config, JsonMap},
+    routing, ALIAS, NAME,
+};
 use busbar_contract::abi::hook::{Tail, CLASS_GATE, PROMPT_RO, USER_NO};
 use busbar_contract::abi::mechanism::door::{MarkWord, Rewrite, Statement, MARK_WORD_HOOK};
 use busbar_contract::abi::mechanism::ticket::CompletionHandle;
@@ -41,19 +44,32 @@ struct Invocation {
     payload: Result<Vec<u8>, &'static str>,
     answer: Option<Result<String, &'static str>>,
 }
+impl Invocation {
+    fn new(config: &Arc<Config>, view: &Decoded<'_>) -> Self {
+        let mut invocation = Self {
+            config: Arc::clone(config),
+            payload: Ok(Vec::new()),
+            answer: None,
+        };
+        let refusal = match &mut invocation.payload {
+            Ok(buf) => routing::payload_into(view, config, buf).err(),
+            Err(_) => None,
+        };
+        if let Some(reason) = refusal {
+            invocation.payload = Err(reason);
+        }
+        invocation
+    }
+}
 fn abstain(reason: &'static str) -> Poll<Verdict> {
     tracing::debug!(reason, "complexity abstained");
     Poll::Ready(Verdict::Abstain)
 }
 impl Hook for Complexity {
     fn decide(&self, view: &Decoded<'_>, op: &Op<'_, HookKind>) -> Poll<Verdict> {
-        let Ok(invocation) = op.context(|| {
-            Arc::new(Mutex::new(Invocation {
-                config: self.config.clone(),
-                payload: routing::payload(view, &self.config),
-                answer: None,
-            }))
-        }) else {
+        let Ok(invocation) =
+            op.context(|| Arc::new(Mutex::new(Invocation::new(&self.config, view))))
+        else {
             return abstain("invocation_context_unavailable");
         };
         let mut invocation = invocation.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,35 +102,27 @@ impl Hook for Complexity {
             Err(reason) => abstain(reason),
         }
     }
-    fn configure(
-        &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
-        version: u64,
-    ) -> Result<(), String> {
+    fn configure(&self, settings: &JsonMap, version: u64) -> Result<(), String> {
         self.checkpoint(settings, version).map(|_| ())
     }
     fn configure_checkpoint(
         &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
+        settings: &JsonMap,
         version: u64,
     ) -> Result<Option<ConfigureCheckpoint>, String> {
         self.checkpoint(settings, version).map(Some)
     }
 }
 impl Complexity {
-    fn checkpoint(
-        &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
-        version: u64,
-    ) -> Result<ConfigureCheckpoint, String> {
-        let proposed = Config::parse(&serde_json::Value::Object(settings.clone()).to_string())?;
+    fn checkpoint(&self, settings: &JsonMap, version: u64) -> Result<ConfigureCheckpoint, String> {
+        let proposed = Config::from_map(settings)?;
         if proposed != *self.config {
             return Err(
                 "complexity settings are immutable per instance; reload the hook configuration"
                     .into(),
             );
         }
-        let bytes = serde_json::to_vec(self.config.as_ref()).map_err(|e| e.to_string())?;
+        let bytes = self.config.checkpoint_bytes()?;
         let mut current = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         let (revision, applied_version) = if version < current.1 {
             *current
