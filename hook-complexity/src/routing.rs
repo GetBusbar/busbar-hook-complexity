@@ -4,7 +4,7 @@
 use crate::config::{Config, MissingConfidence};
 use busbar_contract::abi::sdk::hook::{Decoded, Verdict};
 use serde::Deserialize;
-use serde_json::json;
+use serde::{Serialize, Serializer};
 use std::collections::BTreeMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +16,47 @@ struct Classification {
     source: String,
     schema: String,
 }
-pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+// The child request, serialized straight from the borrowed prompt and tiers. Field order is the
+// key order the child has always received (sorted).
+#[derive(Serialize)]
+struct Body<'a> {
+    messages: Messages<'a>,
+    model: &'a str,
+    tiers: Tiers<'a>,
+    version: u32,
+}
+struct Messages<'a>(&'a [(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)]);
+impl Serialize for Messages<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Message<'a> {
+            role: &'a str,
+            text: &'a str,
+        }
+        s.collect_seq(self.0.iter().map(|(role, text)| Message { role, text }))
+    }
+}
+struct Tiers<'a>(&'a [crate::config::Tier]);
+impl Serialize for Tiers<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Tier<'a> {
+            description: &'a str,
+            examples: &'a [String],
+            label: &'a str,
+        }
+        s.collect_seq(self.0.iter().map(|t| Tier {
+            description: &t.description,
+            examples: &t.examples,
+            label: &t.label,
+        }))
+    }
+}
+pub(crate) fn payload_into(
+    view: &Decoded<'_>,
+    cfg: &Config,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     if view.has_tools {
         return Err("unsupported_tool_projection");
     }
@@ -41,23 +81,20 @@ pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'sta
     {
         return Err("unsupported_message_projection");
     }
-    let messages: Vec<_> = selected
-        .iter()
-        .map(|(role, text)| json!({"role":role,"text":text}))
-        .collect();
-    let tiers: Vec<_> = cfg
-        .tiers
-        .iter()
-        .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-        .collect();
-    let bytes = serde_json::to_vec(
-        &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
+    serde_json::to_writer(
+        &mut *out,
+        &Body {
+            messages: Messages(selected),
+            model: &cfg.classifier_model,
+            tiers: Tiers(&cfg.tiers),
+            version: 1,
+        },
     )
     .map_err(|_| "input_encoding_failed")?;
-    if bytes.len() > cfg.max_input_bytes {
+    if out.len() > cfg.max_input_bytes {
         return Err("input_byte_limit");
     }
-    Ok(bytes)
+    Ok(())
 }
 pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static str> {
     let value: Classification = serde_json::from_slice(bytes).map_err(|_| "malformed_result")?;
@@ -105,22 +142,31 @@ pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict 
     let Some(tier) = cfg.tiers.iter().find(|t| t.label == label) else {
         return Verdict::Abstain;
     };
-    let selected: Vec<_> = view
-        .candidates
-        .iter()
-        .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx)
-        .collect();
+    let mut verdict = Verdict::Prioritize(Vec::with_capacity(view.candidates.len()));
+    let Verdict::Prioritize(selected) = &mut verdict else {
+        return Verdict::Abstain;
+    };
+    selected.extend(
+        view.candidates
+            .iter()
+            .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
+            .map(|c| c.idx),
+    );
     if selected.is_empty() {
         tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
         Verdict::Abstain
     } else {
-        Verdict::Prioritize(selected)
+        verdict
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        payload_into(view, cfg, &mut out).map(|()| out)
+    }
     fn cfg() -> Config {
         Config::parse(r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()
     }
