@@ -217,18 +217,19 @@ pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict 
     let Some(tier) = cfg.tiers.iter().find(|t| t.label == label) else {
         return Verdict::Abstain;
     };
-    let selected: Vec<_> = view
+    let mut authorized = view
         .candidates
         .iter()
         .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx)
-        .collect();
-    if selected.is_empty() {
+        .map(|c| c.idx);
+    let Some(first) = authorized.next() else {
         tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
-        Verdict::Abstain
-    } else {
-        Verdict::Prioritize(selected)
-    }
+        return Verdict::Abstain;
+    };
+    let mut selected = Vec::with_capacity(1 + authorized.size_hint().1.unwrap_or(0));
+    selected.push(first);
+    selected.extend(authorized);
+    Verdict::Prioritize(selected)
 }
 #[cfg(test)]
 mod tests {
