@@ -2,7 +2,6 @@
 //! No general host services are granted to the classifier fixture. Child authority is separate.
 use busbar_contract::services::*;
 pub struct NoGeneralServices;
-#[allow(unused_variables)]
 impl HostServices for NoGeneralServices {
     fn now(&self) -> Reading {
         panic!("classification hook called an ungranted host service")
