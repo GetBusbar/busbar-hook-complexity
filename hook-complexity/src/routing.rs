@@ -3,15 +3,9 @@
 
 use crate::config::{Config, MissingConfidence, Tier};
 use busbar_contract::abi::sdk::hook::{Decoded, Verdict};
-use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::fmt;
-
-/// The classifier's answer. Strings borrow from the child's output buffer (owned only when the
-/// text carries escapes); `probabilities` is kept as its raw text and read against the tiers by
-/// [`Probabilities`], so a valid result allocates nothing.
+use std::collections::BTreeMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Classification<'a> {
@@ -132,66 +126,106 @@ pub(crate) fn payload(view: &Decoded<'_>, cls: &Classifier) -> Result<Vec<u8>, &
     {
         return Err("unsupported_message_projection");
     }
-    // Escaping only lengthens: a request over the limit unescaped is refused without a scan.
-    let framing = HEAD.len() + cls.tail.len() + selected.len() - 1;
-    let unescaped = selected.iter().fold(framing, |n, (role, text)| {
-        n + MESSAGE_FRAMING + role.len() + text.len()
-    });
-    if unescaped > cfg.max_input_bytes {
+    // The encoding is never shorter than the selected text, so a request whose text alone is past
+    // the bound is refused before anything is allocated or encoded.
+    let raw = selected
+        .iter()
+        .map(|(role, text)| role.len() + text.len())
+        .sum::<usize>();
+    if raw > cfg.max_input_bytes {
         return Err("input_byte_limit");
     }
-    // The exact encoded size, before encoding: an oversize request is refused without being
-    // encoded, and the rest is encoded into one buffer of exactly its size. A text with nothing to
-    // escape (its bit in `verbatim`) is copied as is; the role is `user` or `assistant`, always so.
-    let mut encoded = framing;
-    let mut verbatim = 0u64;
-    for (i, (role, text)) in selected.iter().enumerate() {
-        let text_len = escaped_len(text);
-        if text_len == text.len() && i < 64 {
-            verbatim |= 1 << i;
-        }
-        encoded += MESSAGE_FRAMING + role.len() + text_len;
-    }
-    if encoded > cfg.max_input_bytes {
-        return Err("input_byte_limit");
-    }
-    let mut bytes = Vec::with_capacity(encoded);
-    bytes.extend_from_slice(HEAD);
-    for (i, (role, text)) in selected.iter().enumerate() {
-        if i > 0 {
-            bytes.push(b',');
-        }
-        bytes.extend_from_slice(b"{\"role\":\"");
-        bytes.extend_from_slice(role.as_bytes());
-        bytes.extend_from_slice(b"\",\"text\":");
-        if i < 64 && verbatim & (1 << i) != 0 {
-            bytes.push(b'"');
-            bytes.extend_from_slice(text.as_bytes());
-            bytes.push(b'"');
-        } else {
-            serde_json::to_writer(&mut bytes, text.as_ref())
-                .map_err(|_| "input_encoding_failed")?;
-        }
-        bytes.push(b'}');
-    }
-    bytes.extend_from_slice(&cls.tail);
-    debug_assert_eq!(bytes.len(), encoded, "escaped_len agrees with the encoder");
-    if bytes.len() > cfg.max_input_bytes {
-        return Err("input_byte_limit");
-    }
+    let request = ChildRequest {
+        messages: Messages(selected),
+        model: &cfg.classifier_model,
+        tiers: Tiers(&cfg.tiers),
+        version: 1,
+    };
     let mut out = Bounded {
         buf: Vec::with_capacity(estimate(raw, selected.len(), cfg).min(cfg.max_input_bytes)),
         cap: cfg.max_input_bytes,
     };
-    // Every write goes through the bound: an I/O error is the bound refusing a byte.
-    std::io::Write::write_all(&mut out, br#"{"messages":"#).map_err(|_| "input_byte_limit")?;
-    match serde_json::to_writer(&mut out, &Messages(selected)) {
-        Ok(()) => {}
-        Err(e) if e.is_io() => return Err("input_byte_limit"),
-        Err(_) => return Err("input_encoding_failed"),
+    match serde_json::to_writer(&mut out, &request) {
+        Ok(()) => Ok(out.buf),
+        Err(e) if e.is_io() => Err("input_byte_limit"),
+        Err(_) => Err("input_encoding_failed"),
     }
-    std::io::Write::write_all(&mut out, tail).map_err(|_| "input_byte_limit")?;
-    Ok(out.buf)
+}
+/// The encoded size to reserve up front: the text, the request's fixed structure, and room for
+/// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
+fn estimate(raw: usize, messages: usize, cfg: &Config) -> usize {
+    const HEAD: usize = r#"{"messages":[],"model":"","tiers":[],"version":1}"#.len();
+    const MESSAGE: usize = r#"{"role":"","text":""},"#.len();
+    const TIER: usize = r#"{"description":"","examples":[],"label":""},"#.len();
+    let tiers = cfg
+        .tiers
+        .iter()
+        .map(|t| {
+            TIER + t.label.len()
+                + t.description.len()
+                + t.examples.iter().map(|e| e.len() + 3).sum::<usize>()
+        })
+        .sum::<usize>();
+    let text = raw + tiers + cfg.classifier_model.len();
+    HEAD + messages * MESSAGE + text + text / 8
+}
+/// The child request, in the key order (sorted) and the bytes of the `serde_json::json!` tree it
+/// replaces, borrowed from the view and the configuration instead of copied into a tree.
+#[derive(Serialize)]
+struct ChildRequest<'a> {
+    messages: Messages<'a>,
+    model: &'a str,
+    tiers: Tiers<'a>,
+    version: u32,
+}
+struct Messages<'a>(&'a [(Cow<'a, str>, Cow<'a, str>)]);
+impl Serialize for Messages<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|(role, text)| Message { role, text }))
+    }
+}
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'a str,
+    text: &'a str,
+}
+struct Tiers<'a>(&'a [Tier]);
+impl Serialize for Tiers<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|t| TierView {
+            description: &t.description,
+            examples: &t.examples,
+            label: &t.label,
+        }))
+    }
+}
+#[derive(Serialize)]
+struct TierView<'a> {
+    description: &'a str,
+    examples: &'a [String],
+    label: &'a str,
+}
+/// A writer that refuses, before copying, any byte past `cap`, and never holds more than `cap`.
+struct Bounded {
+    buf: Vec<u8>,
+    cap: usize,
+}
+impl std::io::Write for Bounded {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let needed = self.buf.len() + data.len();
+        if needed > self.cap {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        if needed > self.buf.capacity() {
+            let grown = (2 * self.buf.capacity()).max(needed).min(self.cap);
+            self.buf.reserve_exact(grown - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 /// The encoded size to reserve up front: the text, the request's fixed structure, and room for
 /// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
@@ -409,9 +443,8 @@ pub(crate) fn verdict(tier: usize, view: &Decoded<'_>, cfg: &Config) -> Verdict 
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::BTreeMap;
-    fn cfg() -> Classifier {
-        Classifier::new(Config::parse(r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()).unwrap()
+    fn cfg() -> Config {
+        Config::parse(r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()
     }
     #[test]
     fn classification_confidence_threshold_is_inclusive_and_missing_abstains() {
@@ -552,8 +585,8 @@ mod projection_tests {
     use busbar_contract::abi::sdk::hook::{DecodedCandidate, Prompt};
     use busbar_contract::signal::{Signal, SignalBag, SignalValue};
     use serde_json::json;
-    fn config() -> Classifier {
-        Classifier::new(Config::parse(r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()).unwrap()
+    fn config() -> Config {
+        Config::parse(r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()
     }
     fn view() -> Decoded<'static> {
         let mut signals = SignalBag::new();
@@ -882,5 +915,90 @@ mod payload_cost_tests {
             reference(&view, &cfg)
         );
         assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
+    }
+
+    /// Dev's encoder (`json!` tree, `to_vec`, then the bound), the oracle the bytes must equal.
+    fn oracle(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+        let prompt = view.prompt.as_ref().unwrap();
+        let last = prompt
+            .messages
+            .iter()
+            .rposition(|(role, _)| role == "user")
+            .unwrap();
+        let start = last.saturating_sub(cfg.previous_messages);
+        let messages: Vec<_> = prompt.messages[start..=last]
+            .iter()
+            .map(|(role, text)| json!({"role":role,"text":text}))
+            .collect();
+        let tiers: Vec<_> = cfg
+            .tiers
+            .iter()
+            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
+            .collect();
+        let bytes = serde_json::to_vec(
+            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
+        )
+        .map_err(|_| "input_encoding_failed")?;
+        if bytes.len() > cfg.max_input_bytes {
+            return Err("input_byte_limit");
+        }
+        Ok(bytes)
+    }
+    fn with_latest(text: &str) -> Decoded<'static> {
+        let mut v = view();
+        v.prompt.as_mut().unwrap().messages[2].1 = text.to_string().into();
+        v
+    }
+    const ESCAPES: &str = "a \"quoted\" word\nnext\tline \\ back \u{1}\u{1f} del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
+    #[test]
+    fn classification_request_bytes_equal_the_json_tree_encoding() {
+        let mut cfg = config();
+        cfg.tiers[0].examples = vec![ESCAPES.into(), String::new()];
+        cfg.tiers[1].description = ESCAPES.into();
+        for text in [ESCAPES, "latest", &ESCAPES.repeat(40)] {
+            let v = with_latest(text);
+            let want = oracle(&v, &cfg).unwrap();
+            assert_eq!(payload(&v, &cfg).unwrap(), want, "text {text:?}");
+        }
+    }
+    #[test]
+    fn classification_request_at_the_bound_is_admitted_and_one_byte_more_refused() {
+        let mut cfg = config();
+        let v = with_latest(ESCAPES);
+        let exact = oracle(&v, &cfg).unwrap();
+        cfg.max_input_bytes = exact.len();
+        assert_eq!(payload(&v, &cfg).unwrap(), exact);
+        cfg.max_input_bytes = exact.len() - 1;
+        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
+        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
+    }
+    #[test]
+    fn classification_request_under_the_bound_raw_but_over_it_escaped_is_refused() {
+        let mut cfg = config();
+        // Each control byte is one byte raw and six (`\u0001`) encoded.
+        let text = "\u{1}".repeat(1_000);
+        let v = with_latest(&text);
+        let raw = "assistant".len() + "context".len() + "user".len() + text.len();
+        cfg.max_input_bytes = raw + 200;
+        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
+        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
+        // The writer never holds more than its bound, however the encoding grows.
+        let selected = &v.prompt.as_ref().unwrap().messages[1..=2];
+        let request = ChildRequest {
+            messages: Messages(selected),
+            model: &cfg.classifier_model,
+            tiers: Tiers(&cfg.tiers),
+            version: 1,
+        };
+        for start in [0, 1, 64, raw] {
+            let mut out = Bounded {
+                buf: Vec::with_capacity(start),
+                cap: cfg.max_input_bytes,
+            };
+            let err = serde_json::to_writer(&mut out, &request).unwrap_err();
+            assert!(err.is_io());
+            assert!(out.buf.capacity() <= cfg.max_input_bytes.max(start));
+            assert!(out.buf.len() <= cfg.max_input_bytes);
+        }
     }
 }

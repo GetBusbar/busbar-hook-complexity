@@ -159,6 +159,8 @@ impl Hook for Complexity {
             let Some(services) = op.host().and_then(|host| host.services()) else {
                 return abstain("child_service_unavailable");
             };
+            // This poll's room from the instance pool; back in the pool on every exit below.
+            let mut output = self.child_out.take();
             // Same ticket, sequence and owned payload on every poll. Host memoization also
             // survives subsequent routing/failover invocations of this hook.
             let handle = CompletionHandle {
@@ -257,30 +259,45 @@ impl HookOpen for Open {
 busbar_contract::hook_door! {open:Open,statement:STATEMENT,}
 
 #[cfg(test)]
-mod tests {
+mod child_out_tests {
     use super::*;
+
+    fn free(pool: &ChildOut) -> usize {
+        pool.free.lock().unwrap().len()
+    }
+
+    // The pool type only: a re-zero added at the door's call site would not turn this red.
     #[test]
-    fn classification_child_buffer_is_reused_zeroed_and_never_shared_when_reentered() {
-        let first = with_child_out(|out| {
-            assert_eq!(out.len(), CHILD_OUT_BYTES);
-            assert!(out.iter().all(|b| *b == 0));
-            out[..5].copy_from_slice(b"hello");
-            // Re-entered while the thread's buffer is lent: a fresh zeroed buffer, not the same.
-            let inner = with_child_out(|inner| {
-                assert_eq!(inner.len(), CHILD_OUT_BYTES);
-                assert!(inner.iter().all(|b| *b == 0));
-                (inner.as_ptr() as usize, 0)
-            });
-            assert_ne!(inner, out.as_ptr() as usize);
-            (out.as_ptr() as usize, 5)
-        });
-        let second = with_child_out(|out| {
-            assert!(
-                out.iter().all(|b| *b == 0),
-                "written bytes are zeroed again"
-            );
-            (out.as_ptr() as usize, 0)
-        });
-        assert_eq!(first, second, "the thread's buffer is reused");
+    fn a_returned_room_is_reused_as_left_and_never_re_zeroed() {
+        let pool = ChildOut::new();
+        let first = {
+            let mut room = pool.take();
+            assert_eq!(room.len(), CHILD_OUT_BYTES);
+            assert!(room.iter().all(|b| *b == 0), "a new room is zeroed once");
+            room.fill(0xA5);
+            room.as_ptr()
+        };
+        assert_eq!(free(&pool), 1);
+        let room = pool.take();
+        assert_eq!(room.as_ptr(), first, "the same room comes back");
+        assert!(room.iter().all(|b| *b == 0xA5), "and it is not re-zeroed");
+    }
+
+    #[test]
+    fn overlapping_polls_get_distinct_rooms_and_every_exit_returns_them() {
+        let pool = ChildOut::new();
+        {
+            let a = pool.take();
+            let b = pool.take();
+            assert_ne!(a.as_ptr(), b.as_ptr());
+            assert_eq!(free(&pool), 0);
+        }
+        assert_eq!(free(&pool), 2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _room = pool.take();
+            panic!("a poll panics while holding its room");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(free(&pool), 2, "the panicking poll's room came back");
     }
 }
