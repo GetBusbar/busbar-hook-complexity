@@ -153,7 +153,12 @@ impl Hook for Complexity {
             invocation.answer = Some(result);
         }
         match invocation.answer.as_ref().expect("completed child") {
-            Ok(label) => Poll::Ready(routing::verdict(label, view, &invocation.config)),
+            Ok(label) => Poll::Ready(routing::verdict(
+                label,
+                view,
+                &invocation.config,
+                Vec::with_capacity(view.candidates.len()),
+            )),
             Err(reason) => abstain(reason),
         }
     }
@@ -200,7 +205,8 @@ pub struct Open;
 impl HookOpen for Open {
     fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
         let config = Config::parse(settings)?;
-        let tail = routing::payload_tail(&config);
+        let mut tail = Vec::new();
+        let tail = routing::payload_tail(&config, &mut tail).map(|()| tail);
         Ok(Box::new(Complexity {
             config: Arc::new(config),
             tail,
