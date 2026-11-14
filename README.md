@@ -1,4 +1,13 @@
+<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-hook-complexity
+
+Classifies completed request text through a bounded decisions child and prioritizes eligible candidates.
+
+| kind | alias | crate | busbar | license |
+|---|---|---|---|---|
+| `hook` | `complexity` | `busbar-hook-complexity-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+
+<!-- fleet:header:end -->
 
 A text-classification routing hook using an admitted, bounded decisions-plane child request. The host retains caller identity, credentials, budgets, cancellation and parent correlation. The hook receives only the normalized classification answer.
 
