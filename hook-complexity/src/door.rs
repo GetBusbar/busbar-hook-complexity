@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::{
-    config::{Config, JsonMap},
-    routing, ALIAS, NAME,
-};
+use crate::routing::{self, Classifier};
+use crate::{config::Config, ALIAS, NAME};
 use busbar_contract::abi::hook::{Tail, CLASS_GATE, PROMPT_RO, USER_NO};
 use busbar_contract::abi::mechanism::door::{MarkWord, Rewrite, Statement, MARK_WORD_HOOK};
 use busbar_contract::abi::mechanism::ticket::CompletionHandle;
@@ -45,7 +43,10 @@ const MAX_INFLIGHT: usize = 64;
 /// so the room holds the largest answer the host may write.
 const CHILD_OUT_BYTES: usize = 65_536;
 struct Complexity {
-    classifier: Classifier,
+    config: Arc<Config>,
+    /// The payload's fixed tail (model, tiers, version), serialised once at open: settings are
+    /// immutable per instance, so a request encodes only its messages.
+    tail: Result<Vec<u8>, &'static str>,
     checkpoint: Mutex<(u64, u64)>,
     child_out: ChildOut,
 }
@@ -146,8 +147,11 @@ impl Hook for Complexity {
     fn decide(&self, view: &Decoded<'_>, op: &Op<'_, HookKind>) -> Poll<Verdict> {
         let Ok(invocation) = op.context(|| {
             Arc::new(Mutex::new(Invocation {
-                config: Arc::clone(&self.config),
-                payload: routing::payload(view, &self.config),
+                config: self.config.clone(),
+                payload: match &self.tail {
+                    Ok(tail) => routing::payload_with_tail(view, &self.config, tail),
+                    Err(reason) => Err(*reason),
+                },
                 answer: None,
             }))
         }) else {
@@ -209,15 +213,22 @@ impl Hook for Complexity {
     }
 }
 impl Complexity {
-    fn checkpoint(&self, settings: &JsonMap, version: u64) -> Result<ConfigureCheckpoint, String> {
-        let proposed = Config::from_map(settings)?;
-        if proposed != *self.config {
+    fn checkpoint(
+        &self,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        version: u64,
+    ) -> Result<ConfigureCheckpoint, String> {
+        // The map encodes exactly as the object value it is, without cloning it into one.
+        let settings = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        let proposed = Config::parse(&settings)?;
+        let config = &self.classifier.config;
+        if proposed != *config {
             return Err(
                 "complexity settings are immutable per instance; reload the hook configuration"
                     .into(),
             );
         }
-        let bytes = self.config.checkpoint_bytes()?;
+        let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
         let mut current = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         let (revision, applied_version) = if version < current.1 {
             *current
@@ -242,7 +253,8 @@ impl HookOpen for Open {
         let config = Config::parse(settings)?;
         let tail = routing::payload_tail(&config);
         Ok(Box::new(Complexity {
-            classifier: Classifier::new(Config::parse(settings)?)?,
+            config: Arc::new(config),
+            tail,
             checkpoint: Mutex::new((0, 0)),
             child_out: ChildOut::new(),
         }))

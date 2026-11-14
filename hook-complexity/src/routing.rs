@@ -20,88 +20,38 @@ struct Classification<'a> {
     #[serde(borrow)]
     schema: Cow<'a, str>,
 }
-
-/// One tier's classifier-visible definition (sorted keys; `candidates` never leaves the hook).
-#[derive(Serialize)]
-struct TierView<'a> {
-    description: &'a str,
-    examples: &'a [String],
-    label: &'a str,
-}
-
-const HEAD: &[u8] = b"{\"messages\":[";
-/// `{"role":` + `,"text":` + `}` and the two strings' quotes: a message's framing.
-const MESSAGE_FRAMING: usize = 21;
-
-/// The length of `s` as a JSON string body (quotes excluded), as `serde_json` encodes it: quote,
-/// backslash and `\b \t \n \f \r` take two bytes, any other control byte six (`\u00xx`), and
-/// everything else (0x7f and non-ASCII included) one per byte.
-fn escaped_len(s: &str) -> usize {
-    // Quote and backslash add one, a control byte five, less four for the short escapes (8-10,
-    // 12, 13). Per fixed 32-byte block the test and the count are branch-free over `u8` lanes (at
-    // most 32 x 5 fits), which the compiler vectorizes; a clean block (the common case) costs only
-    // the test. The last partial block is padded with spaces, which add nothing.
-    fn block_extra(block: &[u8; 32]) -> usize {
-        let dirty = block.iter().fold(0u8, |d, &b| {
-            d | u8::from(b < 0x20) | u8::from(b == b'"') | u8::from(b == b'\\')
-        });
-        if dirty == 0 {
-            return 0;
-        }
-        usize::from(block.iter().fold(0u8, |sum, &b| {
-            let short = u8::from(b.wrapping_sub(8) < 3) | u8::from(b.wrapping_sub(12) < 2);
-            sum + (u8::from(b == b'"') | u8::from(b == b'\\')) + 5 * u8::from(b < 0x20) - 4 * short
-        }))
+/// The serialised part of every payload that is fixed for an instance: the classifier model, the
+/// tiers and the version, as they follow the messages in the child request (`,"model":..}`). Built
+/// once at open (settings are immutable per instance), so a request encodes only its messages. It
+/// is cut from the full request's own encoding over no messages, so the bytes are the request's.
+pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    const NO_MESSAGES: &[u8] = br#"{"messages":[]"#;
+    let request = ChildRequest {
+        messages: Messages(&[]),
+        model: &cfg.classifier_model,
+        tiers: Tiers(&cfg.tiers),
+        version: 1,
+    };
+    let mut tail = Vec::new();
+    serde_json::to_writer(&mut tail, &request).map_err(|_| "input_encoding_failed")?;
+    if !tail.starts_with(NO_MESSAGES) {
+        return Err("input_encoding_failed");
     }
-    let (blocks, rest) = s.as_bytes().as_chunks::<32>();
-    let mut n = s.len() + blocks.iter().map(block_extra).sum::<usize>();
-    if !rest.is_empty() {
-        let mut last = [b' '; 32];
-        last[..rest.len()].copy_from_slice(rest);
-        n += block_extra(&last);
-    }
-    n
+    tail.copy_within(NO_MESSAGES.len().., 0);
+    tail.truncate(tail.len() - NO_MESSAGES.len());
+    Ok(tail)
 }
-
-/// An immutable configuration with everything a request does not change computed once: the child
-/// request's constant tail (model, tiers, version) and the probability summation order.
-pub(crate) struct Classifier {
-    pub(crate) config: Config,
-    /// `],"model":…,"tiers":[…],"version":1}`, the bytes after the message list.
-    tail: Box<[u8]>,
-    /// Tier indices by label byte order: the order a sorted map sums the probabilities in.
-    sum_order: Box<[usize]>,
+/// [`payload_with_tail`] with the tail built for this call (tests only; the door builds it once).
+#[cfg(test)]
+pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    payload_with_tail(view, cfg, &payload_tail(cfg)?)
 }
-
-impl Classifier {
-    pub(crate) fn new(config: Config) -> Result<Self, String> {
-        let mut tail = Vec::with_capacity(64);
-        tail.extend_from_slice(b"],\"model\":");
-        serde_json::to_writer(&mut tail, &config.classifier_model).map_err(|e| e.to_string())?;
-        tail.extend_from_slice(b",\"tiers\":");
-        let tiers: Vec<_> = config
-            .tiers
-            .iter()
-            .map(|t| TierView {
-                description: &t.description,
-                examples: &t.examples,
-                label: &t.label,
-            })
-            .collect();
-        serde_json::to_writer(&mut tail, &tiers).map_err(|e| e.to_string())?;
-        tail.extend_from_slice(b",\"version\":1}");
-        let mut sum_order: Vec<usize> = (0..config.tiers.len()).collect();
-        sum_order.sort_unstable_by(|a, b| config.tiers[*a].label.cmp(&config.tiers[*b].label));
-        Ok(Self {
-            config,
-            tail: tail.into_boxed_slice(),
-            sum_order: sum_order.into_boxed_slice(),
-        })
-    }
-}
-
-pub(crate) fn payload(view: &Decoded<'_>, cls: &Classifier) -> Result<Vec<u8>, &'static str> {
-    let cfg = &cls.config;
+/// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]).
+pub(crate) fn payload_with_tail(
+    view: &Decoded<'_>,
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     if view.has_tools {
         return Err("unsupported_tool_projection");
     }
@@ -135,97 +85,19 @@ pub(crate) fn payload(view: &Decoded<'_>, cls: &Classifier) -> Result<Vec<u8>, &
     if raw > cfg.max_input_bytes {
         return Err("input_byte_limit");
     }
-    let request = ChildRequest {
-        messages: Messages(selected),
-        model: &cfg.classifier_model,
-        tiers: Tiers(&cfg.tiers),
-        version: 1,
-    };
     let mut out = Bounded {
         buf: Vec::with_capacity(estimate(raw, selected.len(), cfg).min(cfg.max_input_bytes)),
         cap: cfg.max_input_bytes,
     };
-    match serde_json::to_writer(&mut out, &request) {
-        Ok(()) => Ok(out.buf),
-        Err(e) if e.is_io() => Err("input_byte_limit"),
-        Err(_) => Err("input_encoding_failed"),
+    // Every write goes through the bound: an I/O error is the bound refusing a byte.
+    std::io::Write::write_all(&mut out, br#"{"messages":"#).map_err(|_| "input_byte_limit")?;
+    match serde_json::to_writer(&mut out, &Messages(selected)) {
+        Ok(()) => {}
+        Err(e) if e.is_io() => return Err("input_byte_limit"),
+        Err(_) => return Err("input_encoding_failed"),
     }
-}
-/// The encoded size to reserve up front: the text, the request's fixed structure, and room for
-/// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
-fn estimate(raw: usize, messages: usize, cfg: &Config) -> usize {
-    const HEAD: usize = r#"{"messages":[],"model":"","tiers":[],"version":1}"#.len();
-    const MESSAGE: usize = r#"{"role":"","text":""},"#.len();
-    const TIER: usize = r#"{"description":"","examples":[],"label":""},"#.len();
-    let tiers = cfg
-        .tiers
-        .iter()
-        .map(|t| {
-            TIER + t.label.len()
-                + t.description.len()
-                + t.examples.iter().map(|e| e.len() + 3).sum::<usize>()
-        })
-        .sum::<usize>();
-    let text = raw + tiers + cfg.classifier_model.len();
-    HEAD + messages * MESSAGE + text + text / 8
-}
-/// The child request, in the key order (sorted) and the bytes of the `serde_json::json!` tree it
-/// replaces, borrowed from the view and the configuration instead of copied into a tree.
-#[derive(Serialize)]
-struct ChildRequest<'a> {
-    messages: Messages<'a>,
-    model: &'a str,
-    tiers: Tiers<'a>,
-    version: u32,
-}
-struct Messages<'a>(&'a [(Cow<'a, str>, Cow<'a, str>)]);
-impl Serialize for Messages<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(|(role, text)| Message { role, text }))
-    }
-}
-#[derive(Serialize)]
-struct Message<'a> {
-    role: &'a str,
-    text: &'a str,
-}
-struct Tiers<'a>(&'a [Tier]);
-impl Serialize for Tiers<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(|t| TierView {
-            description: &t.description,
-            examples: &t.examples,
-            label: &t.label,
-        }))
-    }
-}
-#[derive(Serialize)]
-struct TierView<'a> {
-    description: &'a str,
-    examples: &'a [String],
-    label: &'a str,
-}
-/// A writer that refuses, before copying, any byte past `cap`, and never holds more than `cap`.
-struct Bounded {
-    buf: Vec<u8>,
-    cap: usize,
-}
-impl std::io::Write for Bounded {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let needed = self.buf.len() + data.len();
-        if needed > self.cap {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        if needed > self.buf.capacity() {
-            let grown = (2 * self.buf.capacity()).max(needed).min(self.cap);
-            self.buf.reserve_exact(grown - self.buf.len());
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    std::io::Write::write_all(&mut out, tail).map_err(|_| "input_byte_limit")?;
+    Ok(out.buf)
 }
 /// The encoded size to reserve up front: the text, the request's fixed structure, and room for
 /// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
@@ -424,22 +296,19 @@ pub(crate) fn verdict(tier: usize, view: &Decoded<'_>, cfg: &Config) -> Verdict 
     let Some(tier) = cfg.tiers.get(tier) else {
         return Verdict::Abstain;
     };
-    let mut verdict = Verdict::Prioritize(Vec::with_capacity(view.candidates.len()));
-    let Verdict::Prioritize(selected) = &mut verdict else {
+    let mut authorized = view
+        .candidates
+        .iter()
+        .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
+        .map(|c| c.idx);
+    let Some(first) = authorized.next() else {
+        tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
         return Verdict::Abstain;
     };
-    selected.extend(
-        view.candidates
-            .iter()
-            .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-            .map(|c| c.idx),
-    );
-    if selected.is_empty() {
-        tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
-        Verdict::Abstain
-    } else {
-        verdict
-    }
+    let mut selected = Vec::with_capacity(1 + authorized.size_hint().1.unwrap_or(0));
+    selected.push(first);
+    selected.extend(authorized);
+    Verdict::Prioritize(selected)
 }
 
 #[cfg(test)]
