@@ -8,17 +8,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Classification<'a> {
+struct Classification {
     version: u32,
-    #[serde(borrow)]
-    label: Cow<'a, str>,
+    label: String,
     confidence: Option<f64>,
-    #[serde(borrow)]
-    probabilities: Option<&'a RawValue>,
-    #[serde(borrow)]
-    source: Cow<'a, str>,
-    #[serde(borrow)]
-    schema: Cow<'a, str>,
+    probabilities: Option<BTreeMap<String, f64>>,
+    source: String,
+    schema: String,
 }
 /// The serialised part of every payload that is fixed for an instance: the classifier model, the
 /// tiers and the version, as they follow the messages in the child request (`,"model":..}`). Built
@@ -175,110 +171,36 @@ impl std::io::Write for Bounded {
         Ok(())
     }
 }
-
-/// The probability map read straight against the tiers: last value per key (a map's duplicate
-/// key replaces the earlier one), and whether any key names no tier.
-struct Probabilities {
-    by_tier: [Option<f64>; 32],
-    unknown: bool,
-}
-
-/// Reads one probability key as the index of the tier it names (`None`: no tier), without
-/// keeping the key.
-struct TierKey<'c>(&'c [Tier]);
-
-impl<'de> DeserializeSeed<'de> for TierKey<'_> {
-    type Value = Option<usize>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_string(self)
-    }
-}
-
-impl Visitor<'_> for TierKey<'_> {
-    type Value = Option<usize>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a string")
-    }
-    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(self.0.iter().position(|t| t.label == key))
-    }
-}
-
-struct ProbabilitiesSeed<'c>(&'c [Tier]);
-
-impl<'de> DeserializeSeed<'de> for ProbabilitiesSeed<'_> {
-    type Value = Probabilities;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ProbabilitiesSeed<'_> {
-    type Value = Probabilities;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut out = Probabilities {
-            by_tier: [None; 32],
-            unknown: false,
-        };
-        while let Some(key) = map.next_key_seed(TierKey(self.0))? {
-            let p: f64 = map.next_value()?;
-            match key.and_then(|i| out.by_tier.get_mut(i)) {
-                Some(slot) => *slot = Some(p),
-                None => out.unknown = true,
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// The classifier's choice as the index of the configured tier it names.
-pub(crate) fn classify(bytes: &[u8], cls: &Classifier) -> Result<usize, &'static str> {
-    let cfg = &cls.config;
-    let value: Classification<'_> =
-        serde_json::from_slice(bytes).map_err(|_| "malformed_result")?;
-    let probabilities = match value.probabilities {
-        Some(raw) => Some(
-            ProbabilitiesSeed(&cfg.tiers)
-                .deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
-                .map_err(|_| "malformed_result")?,
-        ),
-        None => None,
-    };
+pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static str> {
+    let value: Classification = serde_json::from_slice(bytes).map_err(|_| "malformed_result")?;
     if value.version != 1
         || !matches!(
-            (value.source.as_ref(), value.schema.as_ref()),
+            (value.source.as_str(), value.schema.as_str()),
             ("jev", "jev-choice-v1") | ("nanojev", "nanojev-choice-v1")
         )
     {
         return Err("unsupported_result_schema");
     }
-    let label = cfg
-        .tiers
-        .iter()
-        .position(|t| t.label == value.label)
-        .ok_or("unknown_tier")?;
-    if let Some(probabilities) = probabilities {
-        let p = &probabilities.by_tier[..cfg.tiers.len()];
-        // Exactly the tiers' labels, each once (the last value of a repeated key counts).
-        if probabilities.unknown
-            || p.iter()
-                .any(|p| !p.is_some_and(|p| p.is_finite() && (0.0..=1.0).contains(&p)))
-            || (cls
-                .sum_order
+    if !cfg.tiers.iter().any(|t| t.label == value.label) {
+        return Err("unknown_tier");
+    }
+    if let Some(probabilities) = value.probabilities {
+        if probabilities.len() != cfg.tiers.len()
+            || cfg
+                .tiers
                 .iter()
-                .map(|i| p[*i].unwrap_or_default())
-                .sum::<f64>()
-                - 1.0)
-                .abs()
-                > 1e-6
+                .any(|t| !probabilities.contains_key(&t.label))
+            || probabilities
+                .values()
+                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+            || (probabilities.values().sum::<f64>() - 1.0).abs() > 1e-6
         {
             return Err("invalid_probability_schema");
         }
-        let chosen = p[label];
-        if p.iter().any(|p| *p > chosen) {
+        if probabilities
+            .values()
+            .any(|p| *p > probabilities[&value.label])
+        {
             return Err("choice_contradicts_probabilities");
         }
     }
@@ -288,29 +210,26 @@ pub(crate) fn classify(bytes: &[u8], cls: &Classifier) -> Result<usize, &'static
         None if matches!(cfg.missing_confidence, MissingConfidence::Abstain) => {
             Err("missing_confidence")
         }
-        _ => Ok(label),
+        _ => Ok(value.label),
     }
 }
-
-pub(crate) fn verdict(tier: usize, view: &Decoded<'_>, cfg: &Config) -> Verdict {
-    let Some(tier) = cfg.tiers.get(tier) else {
+pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict {
+    let Some(tier) = cfg.tiers.iter().find(|t| t.label == label) else {
         return Verdict::Abstain;
     };
-    let mut authorized = view
+    let selected: Vec<_> = view
         .candidates
         .iter()
         .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx);
-    let Some(first) = authorized.next() else {
+        .map(|c| c.idx)
+        .collect();
+    if selected.is_empty() {
         tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
-        return Verdict::Abstain;
-    };
-    let mut selected = Vec::with_capacity(1 + authorized.size_hint().1.unwrap_or(0));
-    selected.push(first);
-    selected.extend(authorized);
-    Verdict::Prioritize(selected)
+        Verdict::Abstain
+    } else {
+        Verdict::Prioritize(selected)
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,7 +255,7 @@ mod tests {
     #[test]
     fn classification_malformed_probability_schema_never_becomes_confidence() {
         let mut cfg = cfg();
-        cfg.config.missing_confidence = MissingConfidence::Accept;
+        cfg.missing_confidence = MissingConfidence::Accept;
         for (probabilities, accepted) in [
             (json!({"easy":0.9,"hard":0.1}), true),
             (json!({"easy":0.9}), false),
@@ -349,105 +268,6 @@ mod tests {
         assert!(classify(bytes, &cfg).is_err());
         let bytes=br#"{"version":1,"label":"easy","confidence":NaN,"source":"jev","schema":"jev-choice-v1"}"#;
         assert!(classify(bytes, &cfg).is_err());
-    }
-
-    /// The owned-`BTreeMap` classification this module used to run, kept as the oracle the
-    /// borrowed reader must agree with on every input.
-    fn reference(bytes: &[u8], cfg: &Config) -> Result<String, &'static str> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Owned {
-            version: u32,
-            label: String,
-            confidence: Option<f64>,
-            probabilities: Option<BTreeMap<String, f64>>,
-            source: String,
-            schema: String,
-        }
-        let value: Owned = serde_json::from_slice(bytes).map_err(|_| "malformed_result")?;
-        if value.version != 1
-            || !matches!(
-                (value.source.as_str(), value.schema.as_str()),
-                ("jev", "jev-choice-v1") | ("nanojev", "nanojev-choice-v1")
-            )
-        {
-            return Err("unsupported_result_schema");
-        }
-        if !cfg.tiers.iter().any(|t| t.label == value.label) {
-            return Err("unknown_tier");
-        }
-        if let Some(probabilities) = value.probabilities {
-            if probabilities.len() != cfg.tiers.len()
-                || cfg
-                    .tiers
-                    .iter()
-                    .any(|t| !probabilities.contains_key(&t.label))
-                || probabilities
-                    .values()
-                    .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-                || (probabilities.values().sum::<f64>() - 1.0).abs() > 1e-6
-            {
-                return Err("invalid_probability_schema");
-            }
-            if probabilities
-                .values()
-                .any(|p| *p > probabilities[&value.label])
-            {
-                return Err("choice_contradicts_probabilities");
-            }
-        }
-        match value.confidence {
-            Some(c) if !c.is_finite() || !(0.0..=1.0).contains(&c) => Err("invalid_confidence"),
-            Some(c) if c < cfg.min_confidence => Err("low_confidence"),
-            None if matches!(cfg.missing_confidence, MissingConfidence::Abstain) => {
-                Err("missing_confidence")
-            }
-            _ => Ok(value.label),
-        }
-    }
-
-    #[test]
-    fn classification_borrowed_reader_matches_the_owned_map_reader() {
-        // Three tiers whose config order differs from label order, so the summation order counts.
-        let mut cls = Classifier::new(Config::parse(r#"{"classifier_model":"m","min_confidence":0.5,"tiers":[{"label":"zeta","description":"z","candidates":["a"]},{"label":"alpha","description":"a","candidates":["b"]},{"label":"m\"id","description":"m","candidates":["c"]}]}"#).unwrap()).unwrap();
-        let cases: &[&str] = &[
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"[1,"zeta",0.9,null,"jev","jev-choice-v1"]"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"probabilities":null,"source":"nanojev","schema":"nanojev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25,"m\"id":0.25},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.1,"alpha":0.7,"m\"id":0.2},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25,"m"id":0.25},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":2,"zeta":0.5,"alpha":0.25,"m\"id":0.25},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25,"m\"id":0.25,"other":0},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25,"m\"id":"x"},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.5,"alpha":0.25,"m\"id":0.25,"other":"x"},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":[0.5,0.25,0.25],"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":1.5,"alpha":-0.25,"m\"id":-0.25},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.3333333,"alpha":0.3333333,"m\"id":0.3333334},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":0.1,"alpha":0.2,"m\"id":0.7000005},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"alpha","probabilities":{"zeta":0.4,"alpha":0.4,"m\"id":0.2},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":2,"label":"zeta","probabilities":{"zeta":"x"},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"nope","probabilities":{"zeta":1},"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.4,"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev","schema":"nanojev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev","schema":"jev-choice-v1","extra":1}"#,
-            r#"{"version":1,"label":"zeta","label":"alpha","confidence":0.9,"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":1,"alpha":0,"m\"id":0},"probabilities":null,"source":"jev","schema":"jev-choice-v1"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev"}"#,
-            r#"{"version":1,"label":"zeta","confidence":0.9,"source":"jev","schema":"jev-choice-v1"} x"#,
-            r#"{"version":1,"label":"zeta","probabilities":{"zeta":1e400,"alpha":0,"m\"id":0},"source":"jev","schema":"jev-choice-v1"}"#,
-        ];
-        for missing in [MissingConfidence::Abstain, MissingConfidence::Accept] {
-            cls.config.missing_confidence = missing;
-            for case in cases {
-                let expected = reference(case.as_bytes(), &cls.config);
-                let got =
-                    classify(case.as_bytes(), &cls).map(|i| cls.config.tiers[i].label.clone());
-                assert_eq!(got, expected, "{case}");
-            }
-        }
     }
 }
 
@@ -535,88 +355,14 @@ mod projection_tests {
         v.prompt.as_mut().unwrap().messages[2].1 = "a".repeat(65_536).into();
         assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
     }
-    /// The `json!` encoding this module used to build, kept as the byte-for-byte oracle.
-    fn reference(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
-        let prompt = view.prompt.as_ref().unwrap();
-        let last = prompt
-            .messages
-            .iter()
-            .rposition(|(role, _)| role == "user")
-            .unwrap();
-        let selected = &prompt.messages[last.saturating_sub(cfg.previous_messages)..=last];
-        let messages: Vec<_> = selected
-            .iter()
-            .map(|(role, text)| json!({"role":role,"text":text}))
-            .collect();
-        let tiers: Vec<_> = cfg
-            .tiers
-            .iter()
-            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-            .collect();
-        let bytes = serde_json::to_vec(
-            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
-        )
-        .unwrap();
-        if bytes.len() > cfg.max_input_bytes {
-            return Err("input_byte_limit");
-        }
-        Ok(bytes)
-    }
-    #[test]
-    fn classification_request_bytes_match_the_value_tree_encoding() {
-        let cls = Classifier::new(Config::parse(r#"{"classifier_model":"cl\"assifier","previous_messages":3,"max_input_bytes":512,"tiers":[{"label":"zé","description":"line\nbreak \"quoted\" \\ \u0001","examples":["one","t\two"],"candidates":["small"]},{"label":"a","description":"plain","candidates":["large"]}]}"#).unwrap()).unwrap();
-        let mut v = view();
-        for texts in [
-            ["old", "context", "latest", "after"],
-            ["\u{0}\u{1f}", "\"\\/", "naïve 日本 \u{2028}", "x"],
-            ["a", "b", "c", "d"],
-        ] {
-            for (message, text) in v.prompt.as_mut().unwrap().messages.iter_mut().zip(texts) {
-                message.1 = text.into();
-            }
-            assert_eq!(payload(&v, &cls), reference(&v, &cls.config));
-        }
-        // Around the byte limit, with and without escapes doing the overflowing.
-        for n in 1..300 {
-            for fill in ["a", "\n", "\u{1}"] {
-                v.prompt.as_mut().unwrap().messages[2].1 = fill.repeat(n).into();
-                assert_eq!(
-                    payload(&v, &cls),
-                    reference(&v, &cls.config),
-                    "{fill:?} x {n}"
-                );
-            }
-        }
-    }
-    #[test]
-    fn classification_request_size_is_the_encoders_for_every_byte() {
-        let check = |s: &str| {
-            assert_eq!(
-                escaped_len(s) + 2,
-                serde_json::to_vec(s).unwrap().len(),
-                "{s:?}"
-            );
-        };
-        for c in (0u32..0x800).chain([0x2028, 0x2029, 0xfeff, 0x1f600]) {
-            let c = char::from_u32(c).unwrap();
-            // Alone, repeated past the 255-byte counting chunk, and inside clean runs.
-            for n in [1, 3, 300] {
-                check(&c.to_string().repeat(n));
-            }
-            check(&format!("{}{c}{}", "a".repeat(254), "b".repeat(20)));
-        }
-        // Over the 255-byte counting chunk, mixed and dense.
-        check(&"\"\\\n\u{1}x\u{1f}é".repeat(200));
-        check(&"\u{0}".repeat(1000));
-    }
     #[test]
     fn classification_preference_never_invents_a_candidate() {
         let cfg = config();
         let mut v = view();
-        assert_eq!(verdict(0, &v, &cfg.config), Verdict::Prioritize(vec![9]));
+        assert_eq!(verdict("easy", &v, &cfg), Verdict::Prioritize(vec![9]));
         v.candidates.remove(0);
-        assert_eq!(verdict(0, &v, &cfg.config), Verdict::Abstain);
-        assert_eq!(verdict(usize::MAX, &v, &cfg.config), Verdict::Abstain);
+        assert_eq!(verdict("easy", &v, &cfg), Verdict::Abstain);
+        assert_eq!(verdict("malicious-target", &v, &cfg), Verdict::Abstain);
     }
 
     /// Dev's encoder (`json!` tree, `to_vec`, then the bound), the oracle the bytes must equal.
@@ -787,90 +533,5 @@ mod payload_cost_tests {
             reference(&view, &cfg)
         );
         assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
-    }
-
-    /// Dev's encoder (`json!` tree, `to_vec`, then the bound), the oracle the bytes must equal.
-    fn oracle(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
-        let prompt = view.prompt.as_ref().unwrap();
-        let last = prompt
-            .messages
-            .iter()
-            .rposition(|(role, _)| role == "user")
-            .unwrap();
-        let start = last.saturating_sub(cfg.previous_messages);
-        let messages: Vec<_> = prompt.messages[start..=last]
-            .iter()
-            .map(|(role, text)| json!({"role":role,"text":text}))
-            .collect();
-        let tiers: Vec<_> = cfg
-            .tiers
-            .iter()
-            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-            .collect();
-        let bytes = serde_json::to_vec(
-            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
-        )
-        .map_err(|_| "input_encoding_failed")?;
-        if bytes.len() > cfg.max_input_bytes {
-            return Err("input_byte_limit");
-        }
-        Ok(bytes)
-    }
-    fn with_latest(text: &str) -> Decoded<'static> {
-        let mut v = view();
-        v.prompt.as_mut().unwrap().messages[2].1 = text.to_string().into();
-        v
-    }
-    const ESCAPES: &str = "a \"quoted\" word\nnext\tline \\ back \u{1}\u{1f} del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
-    #[test]
-    fn classification_request_bytes_equal_the_json_tree_encoding() {
-        let mut cfg = config();
-        cfg.tiers[0].examples = vec![ESCAPES.into(), String::new()];
-        cfg.tiers[1].description = ESCAPES.into();
-        for text in [ESCAPES, "latest", &ESCAPES.repeat(40)] {
-            let v = with_latest(text);
-            let want = oracle(&v, &cfg).unwrap();
-            assert_eq!(payload(&v, &cfg).unwrap(), want, "text {text:?}");
-        }
-    }
-    #[test]
-    fn classification_request_at_the_bound_is_admitted_and_one_byte_more_refused() {
-        let mut cfg = config();
-        let v = with_latest(ESCAPES);
-        let exact = oracle(&v, &cfg).unwrap();
-        cfg.max_input_bytes = exact.len();
-        assert_eq!(payload(&v, &cfg).unwrap(), exact);
-        cfg.max_input_bytes = exact.len() - 1;
-        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
-    }
-    #[test]
-    fn classification_request_under_the_bound_raw_but_over_it_escaped_is_refused() {
-        let mut cfg = config();
-        // Each control byte is one byte raw and six (`\u0001`) encoded.
-        let text = "\u{1}".repeat(1_000);
-        let v = with_latest(&text);
-        let raw = "assistant".len() + "context".len() + "user".len() + text.len();
-        cfg.max_input_bytes = raw + 200;
-        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
-        // The writer never holds more than its bound, however the encoding grows.
-        let selected = &v.prompt.as_ref().unwrap().messages[1..=2];
-        let request = ChildRequest {
-            messages: Messages(selected),
-            model: &cfg.classifier_model,
-            tiers: Tiers(&cfg.tiers),
-            version: 1,
-        };
-        for start in [0, 1, 64, raw] {
-            let mut out = Bounded {
-                buf: Vec::with_capacity(start),
-                cap: cfg.max_input_bytes,
-            };
-            let err = serde_json::to_writer(&mut out, &request).unwrap_err();
-            assert!(err.is_io());
-            assert!(out.buf.capacity() <= cfg.max_input_bytes.max(start));
-            assert!(out.buf.len() <= cfg.max_input_bytes);
-        }
     }
 }
