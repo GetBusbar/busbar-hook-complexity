@@ -42,6 +42,9 @@ const MAX_INFLIGHT: usize = 64;
 const CHILD_OUT_BYTES: usize = 65_536;
 struct Complexity {
     config: Arc<Config>,
+    /// The payload's fixed tail (model, tiers, version), serialised once at open: settings are
+    /// immutable per instance, so a request encodes only its messages.
+    tail: Result<Vec<u8>, &'static str>,
     checkpoint: Mutex<(u64, u64)>,
     child_out: ChildOut,
 }
@@ -113,7 +116,10 @@ impl Hook for Complexity {
         let Ok(invocation) = op.context(|| {
             Arc::new(Mutex::new(Invocation {
                 config: self.config.clone(),
-                payload: routing::payload(view, &self.config),
+                payload: match &self.tail {
+                    Ok(tail) => routing::payload_with_tail(view, &self.config, tail),
+                    Err(reason) => Err(*reason),
+                },
                 answer: None,
             }))
         }) else {
@@ -200,8 +206,11 @@ impl Complexity {
 pub struct Open;
 impl HookOpen for Open {
     fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
+        let config = Config::parse(settings)?;
+        let tail = routing::payload_tail(&config);
         Ok(Box::new(Complexity {
-            config: Arc::new(Config::parse(settings)?),
+            config: Arc::new(config),
+            tail,
             checkpoint: Mutex::new((0, 0)),
             child_out: ChildOut::new(),
         }))
