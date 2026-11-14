@@ -424,19 +424,22 @@ pub(crate) fn verdict(tier: usize, view: &Decoded<'_>, cfg: &Config) -> Verdict 
     let Some(tier) = cfg.tiers.get(tier) else {
         return Verdict::Abstain;
     };
-    let mut authorized = view
-        .candidates
-        .iter()
-        .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx);
-    let Some(first) = authorized.next() else {
-        tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
+    let mut verdict = Verdict::Prioritize(Vec::with_capacity(view.candidates.len()));
+    let Verdict::Prioritize(selected) = &mut verdict else {
         return Verdict::Abstain;
     };
-    let mut selected = Vec::with_capacity(1 + authorized.size_hint().1.unwrap_or(0));
-    selected.push(first);
-    selected.extend(authorized);
-    Verdict::Prioritize(selected)
+    selected.extend(
+        view.candidates
+            .iter()
+            .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
+            .map(|c| c.idx),
+    );
+    if selected.is_empty() {
+        tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
+        Verdict::Abstain
+    } else {
+        verdict
+    }
 }
 
 #[cfg(test)]
