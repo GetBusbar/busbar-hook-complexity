@@ -28,14 +28,11 @@ pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
         tiers: Tiers(&cfg.tiers),
         version: 1,
     };
-    let mut tail = Vec::new();
-    serde_json::to_writer(&mut tail, &request).map_err(|_| "input_encoding_failed")?;
-    if !tail.starts_with(NO_MESSAGES) {
-        return Err("input_encoding_failed");
-    }
-    tail.copy_within(NO_MESSAGES.len().., 0);
-    tail.truncate(tail.len() - NO_MESSAGES.len());
-    Ok(tail)
+    let encoded = serde_json::to_vec(&request).map_err(|_| "input_encoding_failed")?;
+    encoded
+        .strip_prefix(NO_MESSAGES)
+        .map(<[u8]>::to_vec)
+        .ok_or("input_encoding_failed")
 }
 /// [`payload_with_tail`] with the tail built for this call (tests only; the door builds it once).
 #[cfg(test)]
@@ -221,15 +218,13 @@ pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict 
         .candidates
         .iter()
         .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx);
-    let Some(first) = authorized.next() else {
+        .map(|c| c.idx)
+        .peekable();
+    if authorized.peek().is_none() {
         tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
         return Verdict::Abstain;
-    };
-    let mut selected = Vec::with_capacity(1 + authorized.size_hint().1.unwrap_or(0));
-    selected.push(first);
-    selected.extend(authorized);
-    Verdict::Prioritize(selected)
+    }
+    Verdict::Prioritize(authorized.collect())
 }
 #[cfg(test)]
 mod tests {
