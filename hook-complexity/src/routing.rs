@@ -20,7 +20,7 @@ struct Classification {
 /// tiers and the version, as they follow the messages in the child request (`,"model":..}`). Built
 /// once at open (settings are immutable per instance), so a request encodes only its messages. It
 /// is cut from the full request's own encoding over no messages, so the bytes are the request's.
-pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn payload_tail(cfg: &Config, tail: &mut Vec<u8>) -> Result<(), &'static str> {
     const NO_MESSAGES: &[u8] = br#"{"messages":[]"#;
     let request = ChildRequest {
         messages: Messages(&[]),
@@ -28,16 +28,20 @@ pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
         tiers: Tiers(&cfg.tiers),
         version: 1,
     };
-    let encoded = serde_json::to_vec(&request).map_err(|_| "input_encoding_failed")?;
-    encoded
-        .strip_prefix(NO_MESSAGES)
-        .map(<[u8]>::to_vec)
-        .ok_or("input_encoding_failed")
+    tail.clear();
+    serde_json::to_writer(&mut *tail, &request).map_err(|_| "input_encoding_failed")?;
+    if !tail.starts_with(NO_MESSAGES) {
+        return Err("input_encoding_failed");
+    }
+    tail.drain(..NO_MESSAGES.len());
+    Ok(())
 }
 /// [`payload_with_tail`] with the tail built for this call (tests only; the door builds it once).
 #[cfg(test)]
 pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    payload_with_tail(view, cfg, &payload_tail(cfg)?)
+    let mut tail = Vec::new();
+    payload_tail(cfg, &mut tail)?;
+    payload_with_tail(view, cfg, &tail)
 }
 /// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]).
 pub(crate) fn payload_with_tail(
@@ -210,7 +214,12 @@ pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static st
         _ => Ok(value.label),
     }
 }
-pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict {
+pub(crate) fn verdict(
+    label: &str,
+    view: &Decoded<'_>,
+    cfg: &Config,
+    mut order: Vec<usize>,
+) -> Verdict {
     let Some(tier) = cfg.tiers.iter().find(|t| t.label == label) else {
         return Verdict::Abstain;
     };
@@ -224,7 +233,9 @@ pub(crate) fn verdict(label: &str, view: &Decoded<'_>, cfg: &Config) -> Verdict 
         tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
         return Verdict::Abstain;
     }
-    Verdict::Prioritize(authorized.collect())
+    order.clear();
+    order.extend(authorized);
+    Verdict::Prioritize(order)
 }
 #[cfg(test)]
 mod tests {
@@ -355,10 +366,16 @@ mod projection_tests {
     fn classification_preference_never_invents_a_candidate() {
         let cfg = config();
         let mut v = view();
-        assert_eq!(verdict("easy", &v, &cfg), Verdict::Prioritize(vec![9]));
+        assert_eq!(
+            verdict("easy", &v, &cfg, Vec::new()),
+            Verdict::Prioritize(vec![9])
+        );
         v.candidates.remove(0);
-        assert_eq!(verdict("easy", &v, &cfg), Verdict::Abstain);
-        assert_eq!(verdict("malicious-target", &v, &cfg), Verdict::Abstain);
+        assert_eq!(verdict("easy", &v, &cfg, Vec::new()), Verdict::Abstain);
+        assert_eq!(
+            verdict("malicious-target", &v, &cfg, Vec::new()),
+            Verdict::Abstain
+        );
     }
 
     /// Dev's encoder (`json!` tree, `to_vec`, then the bound), the oracle the bytes must equal.
@@ -522,7 +539,8 @@ mod payload_cost_tests {
     #[test]
     fn complexity_payload_bytes_are_unchanged() {
         let (cfg, view) = (many_tiers(), view());
-        let tail = payload_tail(&cfg).unwrap();
+        let mut tail = Vec::new();
+        payload_tail(&cfg, &mut tail).unwrap();
         assert!(tail.starts_with(br#","model":"#));
         assert_eq!(
             payload_with_tail(&view, &cfg, &tail).unwrap(),
