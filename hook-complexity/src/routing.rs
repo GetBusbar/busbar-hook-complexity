@@ -16,7 +16,38 @@ struct Classification {
     source: String,
     schema: String,
 }
+/// The serialised part of every payload that is fixed for an instance: the classifier model, the
+/// tiers and the version, as they follow the messages in the child request (`,"model":..}`). Built
+/// once at open (settings are immutable per instance), so a request encodes only its messages. It
+/// is cut from the full request's own encoding over no messages, so the bytes are the request's.
+pub(crate) fn payload_tail(cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    const NO_MESSAGES: &[u8] = br#"{"messages":[]"#;
+    let request = ChildRequest {
+        messages: Messages(&[]),
+        model: &cfg.classifier_model,
+        tiers: Tiers(&cfg.tiers),
+        version: 1,
+    };
+    let mut tail = Vec::new();
+    serde_json::to_writer(&mut tail, &request).map_err(|_| "input_encoding_failed")?;
+    if !tail.starts_with(NO_MESSAGES) {
+        return Err("input_encoding_failed");
+    }
+    tail.copy_within(NO_MESSAGES.len().., 0);
+    tail.truncate(tail.len() - NO_MESSAGES.len());
+    Ok(tail)
+}
+/// [`payload_with_tail`] with the tail built for this call (tests only; the door builds it once).
+#[cfg(test)]
 pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    payload_with_tail(view, cfg, &payload_tail(cfg)?)
+}
+/// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]).
+pub(crate) fn payload_with_tail(
+    view: &Decoded<'_>,
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     if view.has_tools {
         return Err("unsupported_tool_projection");
     }
@@ -50,21 +81,19 @@ pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'sta
     if raw > cfg.max_input_bytes {
         return Err("input_byte_limit");
     }
-    let request = ChildRequest {
-        messages: Messages(selected),
-        model: &cfg.classifier_model,
-        tiers: Tiers(&cfg.tiers),
-        version: 1,
-    };
     let mut out = Bounded {
         buf: Vec::with_capacity(estimate(raw, selected.len(), cfg).min(cfg.max_input_bytes)),
         cap: cfg.max_input_bytes,
     };
-    match serde_json::to_writer(&mut out, &request) {
-        Ok(()) => Ok(out.buf),
-        Err(e) if e.is_io() => Err("input_byte_limit"),
-        Err(_) => Err("input_encoding_failed"),
+    // Every write goes through the bound: an I/O error is the bound refusing a byte.
+    std::io::Write::write_all(&mut out, br#"{"messages":"#).map_err(|_| "input_byte_limit")?;
+    match serde_json::to_writer(&mut out, &Messages(selected)) {
+        Ok(()) => {}
+        Err(e) if e.is_io() => return Err("input_byte_limit"),
+        Err(_) => return Err("input_encoding_failed"),
     }
+    std::io::Write::write_all(&mut out, tail).map_err(|_| "input_byte_limit")?;
+    Ok(out.buf)
 }
 /// The encoded size to reserve up front: the text, the request's fixed structure, and room for
 /// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
@@ -419,5 +448,90 @@ mod projection_tests {
             assert!(out.buf.capacity() <= cfg.max_input_bytes.max(start));
             assert!(out.buf.len() <= cfg.max_input_bytes);
         }
+    }
+}
+
+/// W8: the tiers text is fixed for the life of an instance, so a request's payload encodes only its
+/// messages after the tail built once at open, and the bytes sent are the full request's.
+#[cfg(test)]
+mod payload_cost_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn many_tiers() -> Config {
+        let tiers: Vec<_> = (0..32)
+            .map(|t| {
+                json!({
+                    "label": format!("tier-{t}"),
+                    "description": format!("tier {t} \"quoted\""),
+                    "examples": (0..16).map(|e| format!("example {e} of {t}")).collect::<Vec<_>>(),
+                    "candidates": [format!("model-{t}")],
+                })
+            })
+            .collect();
+        Config::parse(
+            &json!({"classifier_model":"classifier","max_input_bytes":65_536,"tiers":tiers})
+                .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn view() -> Decoded<'static> {
+        use busbar_contract::abi::sdk::hook::Prompt;
+        use busbar_contract::signal::{Signal, SignalBag, SignalValue};
+        let mut signals = SignalBag::new();
+        signals.push(Signal::RequestTextComplete, SignalValue::Bool(true));
+        Decoded {
+            request_id: 1,
+            pool: "pool".into(),
+            ingress_dialect: "text".into(),
+            message_count: 1,
+            total_chars: 5,
+            max_tokens: None,
+            has_tools: false,
+            stream: false,
+            signals,
+            prompt: Some(Prompt {
+                system: None,
+                messages: vec![("user".into(), "hello \"there\"\n".into())],
+                body: None,
+            }),
+            user: None,
+            candidates: vec![],
+            budget_remaining: None,
+            budget: vec![],
+            session: None,
+        }
+    }
+
+    /// The bytes the classifier child has always been sent for this view.
+    fn reference(view: &Decoded<'_>, cfg: &Config) -> Vec<u8> {
+        let prompt = view.prompt.as_ref().unwrap();
+        let messages: Vec<_> = prompt
+            .messages
+            .iter()
+            .map(|(role, text)| json!({"role":role,"text":text}))
+            .collect();
+        let tiers: Vec<_> = cfg
+            .tiers
+            .iter()
+            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
+            .collect();
+        serde_json::to_vec(
+            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn complexity_payload_bytes_are_unchanged() {
+        let (cfg, view) = (many_tiers(), view());
+        let tail = payload_tail(&cfg).unwrap();
+        assert!(tail.starts_with(br#","model":"#));
+        assert_eq!(
+            payload_with_tail(&view, &cfg, &tail).unwrap(),
+            reference(&view, &cfg)
+        );
+        assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
     }
 }
