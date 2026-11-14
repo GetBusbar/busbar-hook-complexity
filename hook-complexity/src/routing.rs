@@ -251,3 +251,134 @@ mod projection_tests {
         assert_eq!(verdict("malicious-target", &v, &cfg), Verdict::Abstain);
     }
 }
+
+/// W8: the tiers text is fixed for the life of an instance, so a request's
+/// payload costs only its messages, never a rebuild of every tier.
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod payload_cost_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct Counting;
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+    // SAFETY: forwards to the system allocator; only counts this thread's calls.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                ALLOCATIONS.with(|n| n.set(n.get() + 1));
+            }
+            // SAFETY: the caller's layout contract is forwarded unchanged.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from `alloc` above with this layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                ALLOCATIONS.with(|n| n.set(n.get() + 1));
+            }
+            // SAFETY: forwarded unchanged.
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn allocations(f: impl FnOnce()) -> usize {
+        ALLOCATIONS.with(|n| n.set(0));
+        COUNTING.with(|c| c.set(true));
+        f();
+        COUNTING.with(|c| c.set(false));
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    fn many_tiers() -> Config {
+        let tiers: Vec<_> = (0..32)
+            .map(|t| {
+                json!({
+                    "label": format!("tier-{t}"),
+                    "description": format!("tier {t} \"quoted\""),
+                    "examples": (0..16).map(|e| format!("example {e} of {t}")).collect::<Vec<_>>(),
+                    "candidates": [format!("model-{t}")],
+                })
+            })
+            .collect();
+        Config::parse(
+            &json!({"classifier_model":"classifier","max_input_bytes":65_536,"tiers":tiers})
+                .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn view() -> Decoded<'static> {
+        use busbar_contract::abi::sdk::hook::Prompt;
+        use busbar_contract::signal::{Signal, SignalBag, SignalValue};
+        let mut signals = SignalBag::new();
+        signals.push(Signal::RequestTextComplete, SignalValue::Bool(true));
+        Decoded {
+            request_id: 1,
+            pool: "pool".into(),
+            ingress_dialect: "text".into(),
+            message_count: 1,
+            total_chars: 5,
+            max_tokens: None,
+            has_tools: false,
+            stream: false,
+            signals,
+            prompt: Some(Prompt {
+                system: None,
+                messages: vec![("user".into(), "hello \"there\"\n".into())],
+                body: None,
+            }),
+            user: None,
+            candidates: vec![],
+            budget_remaining: None,
+            budget: vec![],
+            session: None,
+        }
+    }
+
+    /// The bytes the classifier child has always been sent for this view.
+    fn reference(view: &Decoded<'_>, cfg: &Config) -> Vec<u8> {
+        let prompt = view.prompt.as_ref().unwrap();
+        let messages: Vec<_> = prompt
+            .messages
+            .iter()
+            .map(|(role, text)| json!({"role":role,"text":text}))
+            .collect();
+        let tiers: Vec<_> = cfg
+            .tiers
+            .iter()
+            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
+            .collect();
+        serde_json::to_vec(
+            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn complexity_payload_bytes_are_unchanged() {
+        let (cfg, view) = (many_tiers(), view());
+        assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
+    }
+
+    #[test]
+    fn complexity_payload_does_not_rebuild_tiers_per_request() {
+        let (cfg, view) = (many_tiers(), view());
+        let _ = payload(&view, &cfg).unwrap();
+        let n = allocations(|| {
+            let _ = payload(&view, &cfg).unwrap();
+        });
+        assert!(
+            n <= 8,
+            "one request payload over 32 fixed tiers made {n} allocations"
+        );
+    }
+}
