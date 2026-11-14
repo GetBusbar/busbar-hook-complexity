@@ -47,7 +47,17 @@ fn threshold() -> f64 {
 fn input_limit() -> usize {
     16_384
 }
+/// The settings document as the host hands it to `configure`.
+pub(crate) type JsonMap = serde_json::Map<String, serde_json::Value>;
 impl Config {
+    /// Parse and validate a settings map (configure time, never per request).
+    pub fn from_map(settings: &JsonMap) -> Result<Self, String> {
+        Self::parse(&serde_json::Value::Object(settings.clone()).to_string())
+    }
+    /// The canonical settings bytes a configure checkpoint records.
+    pub fn checkpoint_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
     pub fn parse(settings: &str) -> Result<Self, String> {
         let cfg: Self =
             serde_json::from_str(settings).map_err(|e| format!("complexity settings: {e}"))?;

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::routing::{self, Classifier};
-use crate::{config::Config, ALIAS, NAME};
+use crate::{
+    config::{Config, JsonMap},
+    routing, ALIAS, NAME,
+};
 use busbar_contract::abi::hook::{Tail, CLASS_GATE, PROMPT_RO, USER_NO};
 use busbar_contract::abi::mechanism::door::{MarkWord, Rewrite, Statement, MARK_WORD_HOOK};
 use busbar_contract::abi::mechanism::ticket::CompletionHandle;
@@ -51,7 +53,7 @@ struct Complexity {
 /// reused: never per call, never re-zeroed. Only `&room[..len]` the host reported is ever read, and
 /// the classifier answer is not a credential. Dropped with the instance.
 struct ChildOut {
-    free: Mutex<Vec<Box<[u8]>>>,
+    free: Mutex<Vec<Vec<u8>>>,
 }
 impl ChildOut {
     fn new() -> Self {
@@ -71,13 +73,13 @@ impl ChildOut {
 }
 /// A new room: at most once per concurrent slot over the instance's life.
 #[cold]
-fn grow_child_out() -> Box<[u8]> {
-    vec![0; CHILD_OUT_BYTES].into_boxed_slice()
+fn grow_child_out() -> Vec<u8> {
+    vec![0; CHILD_OUT_BYTES]
 }
 /// One poll's room, lent from [`ChildOut`].
 struct Room<'a> {
     pool: &'a ChildOut,
-    room: Option<Box<[u8]>>,
+    room: Option<Vec<u8>>,
 }
 impl std::ops::Deref for Room<'_> {
     type Target = [u8];
@@ -144,7 +146,8 @@ impl Hook for Complexity {
     fn decide(&self, view: &Decoded<'_>, op: &Op<'_, HookKind>) -> Poll<Verdict> {
         let Ok(invocation) = op.context(|| {
             Arc::new(Mutex::new(Invocation {
-                payload: routing::payload(view, &self.classifier),
+                config: Arc::clone(&self.config),
+                payload: routing::payload(view, &self.config),
                 answer: None,
             }))
         }) else {
@@ -194,38 +197,27 @@ impl Hook for Complexity {
             Err(reason) => abstain(reason),
         }
     }
-    fn configure(
-        &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
-        version: u64,
-    ) -> Result<(), String> {
+    fn configure(&self, settings: &JsonMap, version: u64) -> Result<(), String> {
         self.checkpoint(settings, version).map(|_| ())
     }
     fn configure_checkpoint(
         &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
+        settings: &JsonMap,
         version: u64,
     ) -> Result<Option<ConfigureCheckpoint>, String> {
         self.checkpoint(settings, version).map(Some)
     }
 }
 impl Complexity {
-    fn checkpoint(
-        &self,
-        settings: &serde_json::Map<String, serde_json::Value>,
-        version: u64,
-    ) -> Result<ConfigureCheckpoint, String> {
-        // The map encodes exactly as the object value it is, without cloning it into one.
-        let settings = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        let proposed = Config::parse(&settings)?;
-        let config = &self.classifier.config;
-        if proposed != *config {
+    fn checkpoint(&self, settings: &JsonMap, version: u64) -> Result<ConfigureCheckpoint, String> {
+        let proposed = Config::from_map(settings)?;
+        if proposed != *self.config {
             return Err(
                 "complexity settings are immutable per instance; reload the hook configuration"
                     .into(),
             );
         }
-        let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+        let bytes = self.config.checkpoint_bytes()?;
         let mut current = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         let (revision, applied_version) = if version < current.1 {
             *current
