@@ -87,9 +87,23 @@ impl Config {
             }
         }
         // Tier definitions count towards the same bounded child request, including JSON escaping.
-        if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > self.max_input_bytes {
+        let mut encoded = EncodedLen(0);
+        serde_json::to_writer(&mut encoded, self).map_err(|e| e.to_string())?;
+        if encoded.0 > self.max_input_bytes {
             return Err("tier configuration exceeds input byte limit".into());
         }
+        Ok(())
+    }
+}
+
+/// Counts the bytes of an encoding without keeping them.
+struct EncodedLen(usize);
+impl std::io::Write for EncodedLen {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
