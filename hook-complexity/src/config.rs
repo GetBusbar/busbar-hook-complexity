@@ -50,6 +50,11 @@ fn input_limit() -> usize {
 /// The settings document as the host hands it to `configure`.
 pub(crate) type JsonMap = serde_json::Map<String, serde_json::Value>;
 impl Config {
+    /// The child payload's fixed tail ([`crate::routing::payload_tail`]), encoded once at open.
+    pub(crate) fn payload_tail(&self) -> Result<Vec<u8>, &'static str> {
+        let mut tail = Vec::new();
+        crate::routing::payload_tail(self, &mut tail).map(|()| tail)
+    }
     /// Parse and validate a settings map (configure time, never per request).
     pub fn from_map(settings: &JsonMap) -> Result<Self, String> {
         Self::parse(&serde_json::Value::Object(settings.clone()).to_string())
