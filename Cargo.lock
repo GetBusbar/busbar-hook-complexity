@@ -255,6 +255,7 @@ dependencies = [
  "busbar-hook-complexity",
  "busbar-hook-complexity-plugin",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "serde_json",
  "tokio",
 ]
@@ -297,6 +298,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4#1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]
