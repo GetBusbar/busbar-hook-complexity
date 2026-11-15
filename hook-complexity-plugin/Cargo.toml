@@ -39,6 +39,8 @@ busbar-hook-complexity-plugin = { path = ".", features = ["dropped-in"] }
 # The conformance tests load the linked door and dlopen the built cdylib over busbar's REAL loader:
 # dev-only, never in the shipped artifact. Ordinary integration tests exercise the actual doors.
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The safe test host (SDK-SAFE-TEST-HOST): the facade every ported test drives a plugin through.
+busbar-plugin-test = { workspace = true }
 serde_json = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 
