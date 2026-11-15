@@ -33,8 +33,3 @@ tracing = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-busbar-contract = { workspace = true, features = ["test-seal"] }
-
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
