@@ -205,8 +205,7 @@ pub struct Open;
 impl HookOpen for Open {
     fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
         let config = Config::parse(settings)?;
-        let mut tail = Vec::new();
-        let tail = routing::payload_tail(&config, &mut tail).map(|()| tail);
+        let tail = config.payload_tail();
         Ok(Box::new(Complexity {
             config: Arc::new(config),
             tail,
