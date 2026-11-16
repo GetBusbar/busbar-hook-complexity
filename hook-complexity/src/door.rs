@@ -1,261 +1,148 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::config::JsonMap;
-use crate::{config::Config, routing, ALIAS, NAME};
-use busbar_contract::abi::hook::{Tail, CLASS_GATE, PROMPT_RO, USER_NO};
-use busbar_contract::abi::mechanism::door::{MarkWord, Rewrite, Statement, MARK_WORD_HOOK};
-use busbar_contract::abi::mechanism::ticket::CompletionHandle;
-use busbar_contract::abi::sdk::door::{abi_str, alias, statement};
-use busbar_contract::abi::sdk::exchange::Op;
-use busbar_contract::abi::sdk::hook::{
-    statement_with_tail, tail, ConfigureCheckpoint, Decoded, Hook, HookOpen, Verdict,
-};
-use busbar_contract::plugin::markers::HookKind;
-use std::sync::{Arc, Mutex};
-use std::task::Poll;
-const TAIL: &Tail = &tail(CLASS_GATE, PROMPT_RO, USER_NO);
-const MARKS: &[MarkWord] = &[MarkWord {
-    class: MARK_WORD_HOOK,
-    _reserved: 0,
-    word: abi_str(ALIAS),
-}];
-const REWRITES: &[Rewrite] = &[alias(ALIAS)];
-busbar_contract::statement_extensions!(EXTENSIONS:[(busbar_contract::abi::mechanism::extensions::EXT_DECLARES,include_bytes!("../declares.json")),]);
-const STATEMENT: Statement = Statement {
-    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!(
-        "../settings.schema.json"
-    )),
-    extensions: EXTENSIONS,
-    rewrites: REWRITES.as_ptr(),
-    rewrites_len: REWRITES.len(),
-    mark_words: MARKS.as_ptr(),
-    mark_words_len: MARKS.len(),
-    ..statement_with_tail(
-        statement(NAME, env!("CARGO_PKG_VERSION"), MAX_INFLIGHT as u32),
-        TAIL,
-    )
-};
-/// The calls the host may have in flight on one instance at once (the Statement's `max_inflight`).
-const MAX_INFLIGHT: usize = 64;
-/// The room the host writes the classifier's answer into. `hook_child` has no short-buffer answer,
-/// so the room holds the largest answer the host may write.
-const CHILD_OUT_BYTES: usize = 65_536;
-struct Complexity {
-    config: Arc<Config>,
-    /// The payload's fixed tail (model, tiers, version), serialised once at open: settings are
-    /// immutable per instance, so a request encodes only its messages.
-    tail: Result<Vec<u8>, &'static str>,
-    checkpoint: Mutex<(u64, u64)>,
-    child_out: ChildOut,
+//! The hook's door: the `Hook` kind over the pure half in `routing` (IF §8.4). The classifier is asked
+//! through `on_io` (an opinion that needs I/O), once per call; the view and the answer are records.
+
+use crate::config::Config;
+use crate::routing::{self, Verdict};
+use crate::ALIAS;
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::hook;
+use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::Hook;
+use std::future::Future;
+
+/// The settings schema core validates the config against before `open`.
+const SCHEMA: &str = include_str!("../settings.schema.json");
+
+/// The classifier. One call asks the configured classifier target with the request `routing` built and returns
+/// its answer bytes, or the reason the hook abstains.
+///
+/// GAP (ABI-MIN3-INTERFACE §8.4, §6): MIN-3 gives a hook no step that dispatches to a configured model target.
+/// 1.5.5 reached it through the host's invocation-bound `hook_child`; the interface carries only OPEN, FETCH,
+/// SECRET, RECORD and DIRECTORY steps, none of which names a classifier target. [`HostChild`] therefore
+/// abstains until core adds that step (W2-SW-HOOK); everything around it is final.
+pub(crate) trait Child {
+    fn ask<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a;
 }
-/// The instance's child-answer rooms, one per concurrent poll, allocated (zeroed) once each and
-/// reused: never per call, never re-zeroed. Only `&room[..len]` the host reported is ever read, and
-/// the classifier answer is not a credential. Dropped with the instance.
-struct ChildOut {
-    free: Mutex<Vec<Vec<u8>>>,
-}
-impl ChildOut {
-    fn new() -> Self {
-        Self {
-            free: Mutex::new(Vec::with_capacity(MAX_INFLIGHT)),
-        }
-    }
-    /// A room for one poll; it goes back when the guard drops, on every exit. The lock is held
-    /// only for the `pop`, never across the child crossing.
-    fn take(&self) -> Room<'_> {
-        let held = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        Room {
-            pool: self,
-            room: Some(held.unwrap_or_else(grow_child_out)),
+
+/// The production classifier: see the GAP on [`Child`].
+pub(crate) struct HostChild;
+
+impl Child for HostChild {
+    fn ask<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a {
+        async move {
+            let _ = payload;
+            Err("child_dispatch_unavailable")
         }
     }
 }
-/// A new room: at most once per concurrent slot over the instance's life.
-#[cold]
-fn grow_child_out() -> Vec<u8> {
-    vec![0; CHILD_OUT_BYTES]
-}
-/// One poll's room, lent from [`ChildOut`].
-struct Room<'a> {
-    pool: &'a ChildOut,
-    room: Option<Vec<u8>>,
-}
-impl std::ops::Deref for Room<'_> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.room.as_deref().expect("a lent room")
+
+/// The view's bytes, readable only inside the call that owns them.
+pub(crate) trait ViewBytes: Sized {
+    fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R;
+    /// The last read: it ends the view's life with the call.
+    fn take<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.with(f)
     }
 }
-impl std::ops::DerefMut for Room<'_> {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        self.room.as_deref_mut().expect("a lent room")
+
+impl ViewBytes for ChainBytes {
+    fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        ChainBytes::with(self, f)
     }
 }
-impl Drop for Room<'_> {
-    fn drop(&mut self) {
-        if let Some(room) = self.room.take() {
-            self.pool
-                .free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(room);
-        }
+
+impl ViewBytes for &[u8] {
+    fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(self)
     }
 }
-struct Invocation {
-    config: Arc<Config>,
-    payload: Result<Vec<u8>, &'static str>,
-    answer: Option<Result<String, &'static str>>,
+
+/// One routing decision: build the request from the view, ask the classifier once, judge its answer, and order
+/// the view's candidates by the chosen tier. Every refusal along the way is an abstain with its reason.
+pub(crate) async fn decide<C: Child, V: ViewBytes>(
+    child: &C,
+    cfg: &Config,
+    tail: &[u8],
+    view: V,
+) -> Verdict {
+    let payload = match view.with(|bytes| routing::payload_from_view(bytes, cfg, tail)) {
+        Ok(payload) => payload,
+        Err(reason) => return Verdict::Abstain(reason),
+    };
+    let answer = match child.ask(&payload).await {
+        Ok(answer) => answer,
+        Err(reason) => return Verdict::Abstain(reason),
+    };
+    match routing::classify(&answer, cfg) {
+        Ok(tier) => view.take(|bytes| routing::verdict(bytes, tier)),
+        Err(reason) => Verdict::Abstain(reason),
+    }
 }
-fn abstain(reason: &'static str) -> Poll<Verdict> {
-    tracing::debug!(reason, "complexity abstained");
-    Poll::Ready(Verdict::Abstain)
+
+/// The hook instance: immutable settings and the child request's fixed tail, serialised once at open.
+pub struct Complexity {
+    config: Config,
+    tail: Vec<u8>,
 }
+
 impl Hook for Complexity {
-    fn decide(&self, view: &Decoded<'_>, op: &Op<'_, HookKind>) -> Poll<Verdict> {
-        let Ok(invocation) = op.context(|| {
-            Arc::new(Mutex::new(Invocation {
-                config: self.config.clone(),
-                payload: match &self.tail {
-                    Ok(tail) => routing::payload_with_tail(view, &self.config, tail),
-                    Err(reason) => Err(*reason),
-                },
-                answer: None,
-            }))
-        }) else {
-            return abstain("invocation_context_unavailable");
-        };
-        let mut invocation = invocation.lock().unwrap_or_else(|e| e.into_inner());
-        if invocation.answer.is_none() {
-            let bytes = match &invocation.payload {
-                Ok(bytes) => bytes,
-                Err(reason) => return abstain(reason),
-            };
-            let Some(services) = op.host().and_then(|host| host.services()) else {
-                return abstain("child_service_unavailable");
-            };
-            // This poll's room from the instance pool; back in the pool on every exit below.
-            let mut output = self.child_out.take();
-            // Same ticket, sequence and owned payload on every poll. Host memoization also
-            // survives subsequent routing/failover invocations of this hook.
-            let handle = CompletionHandle {
-                ticket: op.ticket(),
-                seq: 0,
-                _reserved: 0,
-            };
-            let result = match services.hook_child(handle, bytes, &mut output) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok((200, bytes))) => routing::classify(bytes, &invocation.config),
-                Poll::Ready(Ok(_)) => Err("classifier_unavailable"),
-                Poll::Ready(Err(_)) => Err("child_refused_or_timed_out"),
-            };
-            invocation.answer = Some(result);
-        }
-        match invocation.answer.as_ref().expect("completed child") {
-            Ok(label) => Poll::Ready(routing::verdict(
-                label,
-                view,
-                &invocation.config,
-                Vec::with_capacity(view.candidates.len()),
-            )),
-            Err(reason) => abstain(reason),
-        }
-    }
-    fn configure(&self, settings: &JsonMap, version: u64) -> Result<(), String> {
-        self.checkpoint(settings, version).map(|_| ())
-    }
-    fn configure_checkpoint(
-        &self,
-        settings: &JsonMap,
-        version: u64,
-    ) -> Result<Option<ConfigureCheckpoint>, String> {
-        self.checkpoint(settings, version).map(Some)
-    }
-}
-impl Complexity {
-    fn checkpoint(&self, settings: &JsonMap, version: u64) -> Result<ConfigureCheckpoint, String> {
-        let proposed = Config::from_map(settings)?;
-        if proposed != *self.config {
-            return Err(
-                "complexity settings are immutable per instance; reload the hook configuration"
-                    .into(),
-            );
-        }
-        let bytes = self.config.checkpoint_bytes()?;
-        let mut current = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        let (revision, applied_version) = if version < current.1 {
-            *current
+    async fn on_io(&self, h: &'static Host, point: u32, view: ChainBytes) -> Result<Reply, Fail> {
+        let verdict = if point == hook::POINT_ROUTE {
+            decide(&HostChild, &self.config, &self.tail, view).await
         } else {
-            (
-                current
-                    .0
-                    .checked_add(1)
-                    .ok_or("configuration revision exhausted")?,
-                version,
-            )
+            Verdict::Abstain("point_not_served")
         };
-        let checkpoint = ConfigureCheckpoint::new(revision, applied_version, bytes)?;
-        *current = (revision, applied_version);
-        Ok(checkpoint)
-    }
-}
-/// Opens a hook with an immutable classification configuration.
-pub struct Open;
-impl HookOpen for Open {
-    fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
-        let config = Config::parse(settings)?;
-        let tail = config.payload_tail();
-        Ok(Box::new(Complexity {
-            config: Arc::new(config),
-            tail,
-            checkpoint: Mutex::new((0, 0)),
-            child_out: ChildOut::new(),
-        }))
-    }
-}
-busbar_contract::hook_door! {open:Open,statement:STATEMENT,}
-
-#[cfg(test)]
-mod child_out_tests {
-    use super::*;
-
-    fn free(pool: &ChildOut) -> usize {
-        pool.free.lock().unwrap().len()
-    }
-
-    // The pool type only: a re-zero added at the door's call site would not turn this red.
-    #[test]
-    fn a_returned_room_is_reused_as_left_and_never_re_zeroed() {
-        let pool = ChildOut::new();
-        let first = {
-            let mut room = pool.take();
-            assert_eq!(room.len(), CHILD_OUT_BYTES);
-            assert!(room.iter().all(|b| *b == 0), "a new room is zeroed once");
-            room.fill(0xA5);
-            room.as_ptr()
-        };
-        assert_eq!(free(&pool), 1);
-        let room = pool.take();
-        assert_eq!(room.as_ptr(), first, "the same room comes back");
-        assert!(room.iter().all(|b| *b == 0xA5), "and it is not re-zeroed");
-    }
-
-    #[test]
-    fn overlapping_polls_get_distinct_rooms_and_every_exit_returns_them() {
-        let pool = ChildOut::new();
-        {
-            let a = pool.take();
-            let b = pool.take();
-            assert_ne!(a.as_ptr(), b.as_ptr());
-            assert_eq!(free(&pool), 0);
+        if let Verdict::Abstain(reason) = &verdict {
+            if h.log_enabled(level::DEBUG) {
+                h.log(level::DEBUG, reason);
+            }
         }
-        assert_eq!(free(&pool), 2);
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _room = pool.take();
-            panic!("a poll panics while holding its room");
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(free(&pool), 2, "the panicking poll's room came back");
+        Ok(routing::reply(&verdict)?)
     }
 }
+
+/// `open` is this plugin's migration (round 31): the settings shape has not changed since 1.x and the plugin
+/// keeps no data, so there is nothing to convert, no marker to read and nothing for `settled` to write back.
+/// A shape it does not know (a newer key) is refused, not ignored.
+impl Open for Complexity {
+    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let config = config
+            .with(Config::parse)
+            .map_err(|e| Fail::refused_because(refused::R_CONFIG, e))?;
+        let tail = routing::payload_tail(&config);
+        Ok(Complexity { config, tail })
+    }
+
+    /// The classifier is a target core owns: this config names no endpoint to OPEN or FETCH.
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        Config::parse(config)
+            .map(drop)
+            .map_err(|e| Fail::refused_because(refused::R_CONFIG, e))
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        // POINT_ROUTE only, as the mask bit `1 << point`; the strategy word a pool names to be served by this
+        // hook (round 12, replacing the 1.5.5 door mark); the request text read-only (`needs_prompt: ro`).
+        let mut points = [0u8; 8];
+        points[..4].copy_from_slice(&(1u32 << hook::POINT_ROUTE).to_le_bytes());
+        d.methods(hook::M_ON_IO)
+            .facts(hook::FB_WANTS_PROMPT)
+            .schema(SCHEMA)
+            .item(hook::tag::D_POINTS, &points)
+            .item_text(hook::tag::D_WORD, ALIAS);
+    }
+}
+
+busbar_plugin_abi::plugin!(Hook, Complexity, former_names: "complexity");
