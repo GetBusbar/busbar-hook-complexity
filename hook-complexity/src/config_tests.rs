@@ -35,5 +35,7 @@ fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
 #[test]
 fn settings_this_plugin_does_not_know_are_refused_not_ignored() {
     assert!(refused(&with(r#""a_newer_setting":true"#)));
-    assert!(refused(&GOOD.replace(r#""description":"simple""#, r#""description":"""#)));
+    assert!(refused(
+        &GOOD.replace(r#""description":"simple""#, r#""description":"""#)
+    ));
 }

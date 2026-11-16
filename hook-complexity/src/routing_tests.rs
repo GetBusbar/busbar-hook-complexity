@@ -55,7 +55,11 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
         let bytes = format!(
             r#"{{"version":1,"label":"easy","probabilities":{probabilities},"source":"jev","schema":"jev-choice-v1"}}"#
         );
-        assert_eq!(classify(bytes.as_bytes(), &cfg).is_ok(), accepted, "{probabilities}");
+        assert_eq!(
+            classify(bytes.as_bytes(), &cfg).is_ok(),
+            accepted,
+            "{probabilities}"
+        );
     }
     let unknown = br#"{"version":1,"label":"../../arbitrary","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
     assert_eq!(classify(unknown, &cfg).unwrap_err(), "unknown_tier");

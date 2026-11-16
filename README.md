@@ -59,10 +59,12 @@ hooks:
 
 `plane` names the deployed decisions instance, and `target_binding` must match `classifier_model`. The host validates that the configured plane, claim and binding exist. Set the budget and deadline to the operator's limits. The hook has no independently selected network destination, credentials or provider API settings. A host with no child grant cannot classify.
 
-Settings are immutable for an opened hook instance; change them through configuration reload, with a new child grant revision. An identical configure replay is acknowledged with a complete checkpoint; a push changing settings is refused. The host memoizes the single child result throughout the admitted parent request, including retries and failover; repeated polls use the same completion handle and owned payload. A child that incurred usage is billed even if its answer is rejected or times out.
+Settings are immutable for an opened hook instance. Core applies a configuration change by opening a new instance with the new settings and swapping it in (there is no `configure` call); a settings shape this plugin does not know (a newer key) is refused, not ignored. `open` is the plugin's own migration: the settings shape has not changed since 1.x and the plugin keeps no data, so there is nothing to convert. The host memoizes the single child result throughout the admitted parent request, including retries and failover. A child that incurred usage is billed even if its answer is rejected or times out.
+
+The hook is a MIN-3 `hook` plugin: it serves `POINT_ROUTE` through `on_io`, claims the strategy word `complexity` (`D_WORD`) and reads the view's records: the `PJ_TOOL_COUNT` and `PJ_TEXT_COMPLETE` facts, the CONVERSATION document and the CANDIDATE records. Its answer is VERDICT (prioritize or abstain) and, for a preference, ORDER.
 
 ## Packaging
 
-The `hook-complexity` rlib and `hook-complexity-plugin` cdylib share one door. Build the dropped-in image with `cargo build -p busbar-hook-complexity-plugin --features dropped-in --release`. Runtime Busbar dependency is only `busbar-contract`.
+The `hook-complexity` rlib and `hook-complexity-plugin` cdylib share one plugin header (`PLUGIN`). CI builds the dropped-in image with the `dropped-in` feature on the plugin crate, in release. The runtime Busbar dependency is only `busbar-plugin-abi`; tests use `busbar-plugin-test` (the hook and migrate suites, and the R131 scan).
 
-The pinned SDK provides child dispatch, explicit text-projection completeness and grouped candidate preference. Local development overrides do not belong in shipped manifests. No live-provider quality, latency, savings or accuracy claim is made by these source fixtures.
+Open interface gap: MIN-3's `hook` kind has no step that dispatches to a configured classifier target (1.5.5's invocation-bound `hook_child`). Until core adds it, the plugin's classifier call abstains with `child_dispatch_unavailable`; the request, the classification and the verdict records are complete. No live-provider quality, latency, savings or accuracy claim is made by these source fixtures.

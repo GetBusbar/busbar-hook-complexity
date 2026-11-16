@@ -5,9 +5,9 @@ use crate::config::Config;
 use crate::fixture::{standard, SETTINGS};
 use crate::routing::{payload_tail, Verdict};
 use crate::{decide, Child, HostChild};
-use std::sync::Mutex;
 use std::future::Future;
 use std::pin::{pin, Pin};
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 /// Polls `f` to completion on this thread and counts the polls.
@@ -63,7 +63,8 @@ impl Child for Scripted {
         }
     }
 }
-const EASY: &str = r#"{"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}"#;
+const EASY: &str =
+    r#"{"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}"#;
 
 fn run(child: &impl Child, view: &[u8]) -> (Verdict, usize) {
     let cfg = Config::parse(SETTINGS.as_bytes()).unwrap();

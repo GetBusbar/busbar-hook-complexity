@@ -36,10 +36,12 @@ pub(crate) fn view(
             weight: 1,
             available_concurrency: 1,
         };
-        w.put_pod_tail(tag::CANDIDATE, &rec, tail.as_bytes()).unwrap();
+        w.put_pod_tail(tag::CANDIDATE, &rec, tail.as_bytes())
+            .unwrap();
     }
     if let Some(conversation) = conversation {
-        w.put(generic::CONVERSATION, conversation.as_bytes()).unwrap();
+        w.put(generic::CONVERSATION, conversation.as_bytes())
+            .unwrap();
     }
     w.as_bytes().to_vec()
 }
