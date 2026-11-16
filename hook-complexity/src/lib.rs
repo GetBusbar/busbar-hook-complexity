@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded text classification through the host's invocation-bound child dispatch.
+//! Bounded text classification: a classifier ranks the request into a configured tier and the hook prefers
+//! that tier's candidates (MIN-3 `hook` kind).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 mod config;
@@ -39,11 +40,18 @@ mod door;
 mod routing;
 /// The plugin's canonical name.
 pub const NAME: &str = "busbar-hook-complexity";
-/// Registry alias and policy word.
+/// Registry alias and strategy word; also the plugin's one `former_names` entry.
 pub const ALIAS: &str = "complexity";
-/// Linked and dropped-in builds share this entry.
-pub use door::{door, MACRO_DOOR};
-/// Linked registration entry.
-pub mod linked {
-    pub use crate::{door, MACRO_DOOR};
-}
+/// The plugin header: a linked build registers it, the cdylib crate exports it.
+pub use door::PLUGIN;
+
+#[cfg(test)]
+use door::{decide, Child, HostChild};
+#[cfg(test)]
+mod config_tests;
+#[cfg(test)]
+mod decide_tests;
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+mod routing_tests;

@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+//! The pure half of the hook: the child request built from the view, the classifier's answer judged against
+//! the settings, and the verdict records written back (IF §8.4). Nothing here touches the host.
+
 use crate::config::{Config, MissingConfidence, Tier};
-use busbar_contract::abi::sdk::hook::{Decoded, Verdict};
-use serde::{Deserialize, Serialize};
+use busbar_plugin_abi::fail::fact::{PJ_TEXT_COMPLETE, PJ_TOOL_COUNT};
+use busbar_plugin_abi::hook::{
+    tag, CandidateRec, Verdict as VerdictRec, VERB_ABSTAIN, VERB_PRIORITIZE,
+};
+use busbar_plugin_abi::records::{tag as generic, FactRec, Full, Records, Reply, Writer};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+
+/// What the hook answers: no opinion (and why), or the candidates of the chosen tier, in view order.
+pub(crate) enum Verdict {
+    Abstain(&'static str),
+    Prioritize(Vec<u32>),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Classification {
@@ -16,164 +32,267 @@ struct Classification {
     source: String,
     schema: String,
 }
-/// The serialised part of every payload that is fixed for an instance: the classifier model, the
-/// tiers and the version, as they follow the messages in the child request (`,"model":..}`). Built
-/// once at open (settings are immutable per instance), so a request encodes only its messages. It
-/// is cut from the full request's own encoding over no messages, so the bytes are the request's.
-pub(crate) fn payload_tail(cfg: &Config, tail: &mut Vec<u8>) -> Result<(), &'static str> {
-    const NO_MESSAGES: &[u8] = br#"{"messages":[]"#;
-    let request = ChildRequest {
-        messages: Messages(&[]),
-        model: &cfg.classifier_model,
-        tiers: Tiers(&cfg.tiers),
-        version: 1,
-    };
-    tail.clear();
-    serde_json::to_writer(&mut *tail, &request).map_err(|_| "input_encoding_failed")?;
-    if !tail.starts_with(NO_MESSAGES) {
-        return Err("input_encoding_failed");
-    }
-    tail.drain(..NO_MESSAGES.len());
-    Ok(())
+
+/// The parts of the view this hook reads: the projection facts and the one CONVERSATION document.
+struct View<'a> {
+    tool_count: u64,
+    text_complete: bool,
+    conversation: Option<&'a [u8]>,
 }
-/// [`payload_with_tail`] with the tail built for this call (tests only; the door builds it once).
-#[cfg(test)]
-pub(crate) fn payload(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    let mut tail = Vec::new();
-    payload_tail(cfg, &mut tail)?;
-    payload_with_tail(view, cfg, &tail)
-}
-/// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]).
-pub(crate) fn payload_with_tail(
-    view: &Decoded<'_>,
-    cfg: &Config,
-    tail: &[u8],
-) -> Result<Vec<u8>, &'static str> {
-    if view.has_tools {
-        return Err("unsupported_tool_projection");
-    }
-    if view
-        .signals
-        .get(busbar_contract::signal::Signal::RequestTextComplete)
-        != Some(&busbar_contract::signal::SignalValue::Bool(true))
-    {
-        return Err("incomplete_text_projection");
-    }
-    let prompt = view.prompt.as_ref().ok_or("prompt_not_granted")?;
-    let last = prompt
-        .messages
-        .iter()
-        .rposition(|(role, _)| role == "user")
-        .ok_or("missing_user_request")?;
-    let start = last.saturating_sub(cfg.previous_messages);
-    let selected = &prompt.messages[start..=last];
-    if selected
-        .iter()
-        .any(|(role, text)| !matches!(role.as_ref(), "user" | "assistant") || text.is_empty())
-    {
-        return Err("unsupported_message_projection");
-    }
-    // The encoding is never shorter than the selected text, so a request whose text alone is past
-    // the bound is refused before anything is allocated or encoded.
-    let raw = selected
-        .iter()
-        .map(|(role, text)| role.len() + text.len())
-        .sum::<usize>();
-    if raw > cfg.max_input_bytes {
-        return Err("input_byte_limit");
-    }
-    let mut out = Bounded {
-        buf: Vec::with_capacity(estimate(raw, selected.len(), cfg).min(cfg.max_input_bytes)),
-        cap: cfg.max_input_bytes,
-    };
-    // Every write goes through the bound: an I/O error is the bound refusing a byte.
-    std::io::Write::write_all(&mut out, br#"{"messages":"#).map_err(|_| "input_byte_limit")?;
-    match serde_json::to_writer(&mut out, &Messages(selected)) {
-        Ok(()) => {}
-        Err(e) if e.is_io() => return Err("input_byte_limit"),
-        Err(_) => return Err("input_encoding_failed"),
-    }
-    std::io::Write::write_all(&mut out, tail).map_err(|_| "input_byte_limit")?;
-    Ok(out.buf)
-}
-/// The encoded size to reserve up front: the text, the request's fixed structure, and room for
-/// the escapes prose carries (quotes, newlines), so the one reservation usually suffices.
-fn estimate(raw: usize, messages: usize, cfg: &Config) -> usize {
-    const HEAD: usize = r#"{"messages":[],"model":"","tiers":[],"version":1}"#.len();
-    const MESSAGE: usize = r#"{"role":"","text":""},"#.len();
-    const TIER: usize = r#"{"description":"","examples":[],"label":""},"#.len();
-    let tiers = cfg
-        .tiers
-        .iter()
-        .map(|t| {
-            TIER + t.label.len()
-                + t.description.len()
-                + t.examples.iter().map(|e| e.len() + 3).sum::<usize>()
-        })
-        .sum::<usize>();
-    let text = raw + tiers + cfg.classifier_model.len();
-    HEAD + messages * MESSAGE + text + text / 8
-}
-/// The child request, in the key order (sorted) and the bytes of the `serde_json::json!` tree it
-/// replaces, borrowed from the view and the configuration instead of copied into a tree.
-#[derive(Serialize)]
-struct ChildRequest<'a> {
-    messages: Messages<'a>,
-    model: &'a str,
-    tiers: Tiers<'a>,
-    version: u32,
-}
-struct Messages<'a>(&'a [(Cow<'a, str>, Cow<'a, str>)]);
-impl Serialize for Messages<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(|(role, text)| Message { role, text }))
+
+impl<'a> View<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        let mut view = View {
+            tool_count: 0,
+            text_complete: false,
+            conversation: None,
+        };
+        for rec in Records::new(bytes) {
+            let rec = rec.map_err(|_| "view_malformed")?;
+            match rec.tag {
+                generic::FACT => {
+                    let fact: FactRec = rec.pod().map_err(|_| "view_malformed")?;
+                    match fact.key {
+                        PJ_TOOL_COUNT => view.tool_count = fact.value,
+                        PJ_TEXT_COMPLETE => view.text_complete = fact.value == 1,
+                        _ => {}
+                    }
+                }
+                generic::CONVERSATION => view.conversation = Some(rec.body),
+                _ => {}
+            }
+        }
+        Ok(view)
     }
 }
-#[derive(Serialize)]
+
+/// The generic CONVERSATION document (IF §3): only what the classifier request needs.
+#[derive(Deserialize)]
+struct Conversation<'a> {
+    #[serde(borrow, default)]
+    messages: Vec<Message<'a>>,
+}
+
+#[derive(Deserialize)]
 struct Message<'a> {
-    role: &'a str,
-    text: &'a str,
+    #[serde(borrow)]
+    role: Cow<'a, str>,
+    content: Content<'a>,
 }
-struct Tiers<'a>(&'a [Tier]);
-impl Serialize for Tiers<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(|t| TierView {
-            description: &t.description,
-            examples: &t.examples,
-            label: &t.label,
-        }))
+
+/// A message's content: plain text, or anything else (an array of parts), which this hook refuses.
+enum Content<'a> {
+    Text(Cow<'a, str>),
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Reader<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for Reader<'a> {
+            type Value = Content<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or an array of parts")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(v.to_owned())))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Content::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Content::Other)
+            }
+        }
+        d.deserialize_any(Reader(PhantomData))
     }
 }
-#[derive(Serialize)]
-struct TierView<'a> {
-    description: &'a str,
-    examples: &'a [String],
-    label: &'a str,
-}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 /// A writer that refuses, before copying, any byte past `cap`, and never holds more than `cap`.
-struct Bounded {
-    buf: Vec<u8>,
+pub(crate) struct Bounded {
+    pub(crate) buf: Vec<u8>,
     cap: usize,
 }
-impl std::io::Write for Bounded {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+
+impl Bounded {
+    pub(crate) fn new(reserve: usize, cap: usize) -> Self {
+        Bounded {
+            buf: Vec::with_capacity(reserve.min(cap)),
+            cap,
+        }
+    }
+    fn raw(&mut self, data: &[u8]) -> Result<(), &'static str> {
         let needed = self.buf.len() + data.len();
         if needed > self.cap {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
+            return Err("input_byte_limit");
         }
         if needed > self.buf.capacity() {
-            let grown = (2 * self.buf.capacity()).max(needed).min(self.cap);
+            let grown = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(self.cap);
             self.buf.reserve_exact(grown - self.buf.len());
         }
         self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+    /// One JSON string, escaped as JSON requires and no more: `"`, `\`, and the control bytes below 0x20.
+    pub(crate) fn string(&mut self, s: &str) -> Result<(), &'static str> {
+        self.raw(b"\"")?;
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (at, &b) in bytes.iter().enumerate() {
+            let mut unicode = [0u8; 6];
+            let escape: &[u8] = match b {
+                b'"' => br#"\""#,
+                b'\\' => br"\\",
+                0x08 => br"\b",
+                0x0c => br"\f",
+                b'\n' => br"\n",
+                b'\r' => br"\r",
+                b'\t' => br"\t",
+                0..=0x1f => {
+                    unicode = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[usize::from(b >> 4)],
+                        HEX[usize::from(b & 15)],
+                    ];
+                    &unicode
+                }
+                _ => continue,
+            };
+            self.raw(&bytes[start..at])?;
+            self.raw(escape)?;
+            start = at + 1;
+        }
+        self.raw(&bytes[start..])?;
+        self.raw(b"\"")
+    }
 }
-pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static str> {
-    let value: Classification = serde_json::from_slice(bytes).map_err(|_| "malformed_result")?;
+
+/// The serialised part of every request that is fixed for an instance: the classifier model, the tiers and the
+/// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once at
+/// open (settings are immutable per instance), so a request encodes only its messages.
+pub(crate) fn payload_tail(cfg: &Config) -> Vec<u8> {
+    let fixed: usize = cfg
+        .tiers
+        .iter()
+        .map(|t| {
+            48 + t.label.len()
+                + t.description.len()
+                + t.examples.iter().map(|e| e.len() + 3).sum::<usize>()
+        })
+        .sum();
+    let mut out = Bounded::new(
+        64 + cfg.classifier_model.len() + fixed + fixed / 8,
+        usize::MAX,
+    );
+    // The bound is usize::MAX, so the writes cannot refuse.
+    let _ = write_tail(&mut out, cfg);
+    out.buf
+}
+
+fn write_tail(out: &mut Bounded, cfg: &Config) -> Result<(), &'static str> {
+    out.raw(br#","model":"#)?;
+    out.string(&cfg.classifier_model)?;
+    out.raw(br#","tiers":["#)?;
+    for (at, tier) in cfg.tiers.iter().enumerate() {
+        if at > 0 {
+            out.raw(b",")?;
+        }
+        out.raw(br#"{"description":"#)?;
+        out.string(&tier.description)?;
+        out.raw(br#","examples":["#)?;
+        for (n, example) in tier.examples.iter().enumerate() {
+            if n > 0 {
+                out.raw(b",")?;
+            }
+            out.string(example)?;
+        }
+        out.raw(br#"],"label":"#)?;
+        out.string(&tier.label)?;
+        out.raw(b"}")?;
+    }
+    out.raw(br#"],"version":1}"#)
+}
+
+/// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]). An `Err` is the reason
+/// the hook abstains without asking the classifier.
+pub(crate) fn payload_from_view(
+    view: &[u8],
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let view = View::read(view)?;
+    if view.tool_count != 0 {
+        return Err("unsupported_tool_projection");
+    }
+    if !view.text_complete {
+        return Err("incomplete_text_projection");
+    }
+    let document = view.conversation.ok_or("prompt_not_granted")?;
+    let conversation: Conversation<'_> =
+        sonic_rs::from_slice(document).map_err(|_| "unsupported_message_projection")?;
+    let messages = &conversation.messages;
+    let last = messages
+        .iter()
+        .rposition(|m| m.role == "user")
+        .ok_or("missing_user_request")?;
+    let selected = &messages[last.saturating_sub(cfg.previous_messages)..=last];
+    // The encoding is never shorter than the selected text, so a request whose text alone is past the bound is
+    // refused before anything is allocated or encoded.
+    let mut raw = 0;
+    for m in selected {
+        match &m.content {
+            Content::Text(text) if !text.is_empty() && matches!(&*m.role, "user" | "assistant") => {
+                raw += m.role.len() + text.len();
+            }
+            _ => return Err("unsupported_message_projection"),
+        }
+    }
+    if raw > cfg.max_input_bytes {
+        return Err("input_byte_limit");
+    }
+    // Room for the text, the fixed structure and the escapes prose carries (quotes, newlines).
+    let reserve = raw + raw / 8 + tail.len() + selected.len() * 32 + 16;
+    let mut out = Bounded::new(reserve, cfg.max_input_bytes);
+    out.raw(br#"{"messages":["#)?;
+    for (at, m) in selected.iter().enumerate() {
+        let Content::Text(text) = &m.content else {
+            return Err("unsupported_message_projection");
+        };
+        if at > 0 {
+            out.raw(b",")?;
+        }
+        out.raw(br#"{"role":"#)?;
+        out.string(&m.role)?;
+        out.raw(br#","text":"#)?;
+        out.string(text)?;
+        out.raw(b"}")?;
+    }
+    out.raw(b"]")?;
+    out.raw(tail)?;
+    Ok(out.buf)
+}
+
+/// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
+pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
+    let value: Classification = sonic_rs::from_slice(bytes).map_err(|_| "malformed_result")?;
     if value.version != 1
         || !matches!(
             (value.source.as_str(), value.schema.as_str()),
@@ -182,9 +301,11 @@ pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static st
     {
         return Err("unsupported_result_schema");
     }
-    if !cfg.tiers.iter().any(|t| t.label == value.label) {
-        return Err("unknown_tier");
-    }
+    let tier = cfg
+        .tiers
+        .iter()
+        .find(|t| t.label == value.label)
+        .ok_or("unknown_tier")?;
     if let Some(probabilities) = value.probabilities {
         if probabilities.len() != cfg.tiers.len()
             || cfg
@@ -211,341 +332,62 @@ pub(crate) fn classify(bytes: &[u8], cfg: &Config) -> Result<String, &'static st
         None if matches!(cfg.missing_confidence, MissingConfidence::Abstain) => {
             Err("missing_confidence")
         }
-        _ => Ok(value.label),
+        _ => Ok(tier),
     }
 }
-pub(crate) fn verdict(
-    label: &str,
-    view: &Decoded<'_>,
-    cfg: &Config,
-    mut order: Vec<usize>,
-) -> Verdict {
-    let Some(tier) = cfg.tiers.iter().find(|t| t.label == label) else {
-        return Verdict::Abstain;
-    };
-    let mut authorized = view
-        .candidates
-        .iter()
-        .filter(|c| tier.candidates.iter().any(|m| m == c.model.as_ref()))
-        .map(|c| c.idx)
-        .peekable();
-    if authorized.peek().is_none() {
-        tracing::debug!(reason = "no_authorized_candidates", "complexity abstained");
-        return Verdict::Abstain;
+
+/// The view's candidates the tier authorises, by their `index`, in view order. Never invents a candidate.
+pub(crate) fn verdict(view: &[u8], tier: &Tier) -> Verdict {
+    let mut order = Vec::new();
+    for rec in Records::new(view) {
+        let Ok(rec) = rec else {
+            return Verdict::Abstain("view_malformed");
+        };
+        if rec.tag != tag::CANDIDATE {
+            continue;
+        }
+        let Ok((candidate, tail)) = rec.pod_tail::<CandidateRec>() else {
+            return Verdict::Abstain("view_malformed");
+        };
+        let model = Records::new(tail)
+            .filter_map(Result::ok)
+            .find(|r| r.tag == tag::C_MODEL)
+            .and_then(|r| r.text().ok());
+        if model.is_some_and(|m| tier.candidates.iter().any(|c| c == m)) {
+            order.push(candidate.index);
+        }
     }
-    order.clear();
-    order.extend(authorized);
+    if order.is_empty() {
+        return Verdict::Abstain("no_authorized_candidates");
+    }
     Verdict::Prioritize(order)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    fn cfg() -> Config {
-        Config::parse(r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()
-    }
-    #[test]
-    fn classification_confidence_threshold_is_inclusive_and_missing_abstains() {
-        let cfg = cfg();
-        for (confidence, accepted) in [
-            (json!(0.69), false),
-            (json!(0.7), true),
-            (json!(0.71), true),
-            (json!(null), false),
-            (json!(1.1), false),
-            (json!(-0.1), false),
-        ] {
-            let bytes=serde_json::to_vec(&json!({"version":1,"label":"easy","confidence":confidence,"source":"jev","schema":"jev-choice-v1"})).unwrap();
-            assert_eq!(classify(&bytes, &cfg).is_ok(), accepted);
-        }
-    }
-    #[test]
-    fn classification_malformed_probability_schema_never_becomes_confidence() {
-        let mut cfg = cfg();
-        cfg.missing_confidence = MissingConfidence::Accept;
-        for (probabilities, accepted) in [
-            (json!({"easy":0.9,"hard":0.1}), true),
-            (json!({"easy":0.9}), false),
-            (json!({"easy":0.9,"hard":0.9}), false),
-        ] {
-            let bytes=serde_json::to_vec(&json!({"version":1,"label":"easy","probabilities":probabilities,"source":"jev","schema":"jev-choice-v1"})).unwrap();
-            assert_eq!(classify(&bytes, &cfg).is_ok(), accepted);
-        }
-        let bytes=br#"{"version":1,"label":"../../arbitrary","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
-        assert!(classify(bytes, &cfg).is_err());
-        let bytes=br#"{"version":1,"label":"easy","confidence":NaN,"source":"jev","schema":"jev-choice-v1"}"#;
-        assert!(classify(bytes, &cfg).is_err());
-    }
-}
 
-#[cfg(test)]
-mod projection_tests {
-    use super::*;
-    use busbar_contract::abi::sdk::hook::{DecodedCandidate, Prompt};
-    use busbar_contract::signal::{Signal, SignalBag, SignalValue};
-    use serde_json::json;
-    fn config() -> Config {
-        Config::parse(r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#).unwrap()
-    }
-    fn view() -> Decoded<'static> {
-        let mut signals = SignalBag::new();
-        signals.push(Signal::RequestTextComplete, SignalValue::Bool(true));
-        Decoded {
-            request_id: 1,
-            pool: "pool".into(),
-            ingress_dialect: "text".into(),
-            message_count: 4,
-            total_chars: 20,
-            max_tokens: None,
-            has_tools: false,
-            stream: false,
-            signals,
-            prompt: Some(Prompt {
-                system: None,
-                messages: vec![
-                    ("user".into(), "old".into()),
-                    ("assistant".into(), "context".into()),
-                    ("user".into(), "latest".into()),
-                    ("assistant".into(), "after".into()),
-                ],
-                body: None,
-            }),
-            user: None,
-            candidates: vec![candidate(9, "small"), candidate(2, "large")],
-            budget_remaining: None,
-            budget: vec![],
-            session: None,
+/// The answer records: VERDICT, then ORDER (u32 LE indices) for a preference.
+pub(crate) fn reply(verdict: &Verdict) -> Result<Reply, Full> {
+    let mut w = Reply::with_capacity(64);
+    match verdict {
+        Verdict::Abstain(_) => w.put_pod(
+            tag::VERDICT,
+            &VerdictRec {
+                verb: VERB_ABSTAIN,
+                reject_status: 0,
+            },
+        )?,
+        Verdict::Prioritize(order) => {
+            w.put_pod(
+                tag::VERDICT,
+                &VerdictRec {
+                    verb: VERB_PRIORITIZE,
+                    reject_status: 0,
+                },
+            )?;
+            let mut indices = Vec::with_capacity(order.len() * 4);
+            for index in order {
+                indices.extend_from_slice(&index.to_le_bytes());
+            }
+            w.put(tag::ORDER, &indices)?;
         }
     }
-    fn candidate(idx: usize, model: &'static str) -> DecodedCandidate<'static> {
-        DecodedCandidate {
-            idx,
-            model: model.into(),
-            provider: "provider".into(),
-            weight: 1,
-            context_max: None,
-            tier: None,
-            cost_per_mtok: None,
-            tags: vec![],
-            latency_ms: None,
-            available_concurrency: 1,
-            budget_remaining: None,
-            rate_headroom: None,
-            signals: SignalBag::new(),
-        }
-    }
-    #[test]
-    fn classification_window_is_latest_user_and_bounded_history() {
-        let cfg = config();
-        let view = view();
-        let bytes = payload(&view, &cfg).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            value["messages"],
-            json!([{"role":"assistant","text":"context"},{"role":"user","text":"latest"}])
-        );
-        assert!(value["tiers"][0].get("candidates").is_none());
-    }
-    #[test]
-    fn classification_skips_ungranted_incomplete_tool_and_oversize_projections() {
-        let cfg = config();
-        let mut v = view();
-        v.prompt = None;
-        assert_eq!(payload(&v, &cfg), Err("prompt_not_granted"));
-        let mut v = view();
-        v.signals = SignalBag::new();
-        assert_eq!(payload(&v, &cfg), Err("incomplete_text_projection"));
-        let mut v = view();
-        v.has_tools = true;
-        assert_eq!(payload(&v, &cfg), Err("unsupported_tool_projection"));
-        let mut v = view();
-        v.prompt.as_mut().unwrap().messages[2].1 = "a".repeat(65_536).into();
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
-    }
-    #[test]
-    fn classification_preference_never_invents_a_candidate() {
-        let cfg = config();
-        let mut v = view();
-        assert_eq!(
-            verdict("easy", &v, &cfg, Vec::new()),
-            Verdict::Prioritize(vec![9])
-        );
-        v.candidates.remove(0);
-        assert_eq!(verdict("easy", &v, &cfg, Vec::new()), Verdict::Abstain);
-        assert_eq!(
-            verdict("malicious-target", &v, &cfg, Vec::new()),
-            Verdict::Abstain
-        );
-    }
-
-    /// Dev's encoder (`json!` tree, `to_vec`, then the bound), the oracle the bytes must equal.
-    fn oracle(view: &Decoded<'_>, cfg: &Config) -> Result<Vec<u8>, &'static str> {
-        let prompt = view.prompt.as_ref().unwrap();
-        let last = prompt
-            .messages
-            .iter()
-            .rposition(|(role, _)| role == "user")
-            .unwrap();
-        let start = last.saturating_sub(cfg.previous_messages);
-        let messages: Vec<_> = prompt.messages[start..=last]
-            .iter()
-            .map(|(role, text)| json!({"role":role,"text":text}))
-            .collect();
-        let tiers: Vec<_> = cfg
-            .tiers
-            .iter()
-            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-            .collect();
-        let bytes = serde_json::to_vec(
-            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
-        )
-        .map_err(|_| "input_encoding_failed")?;
-        if bytes.len() > cfg.max_input_bytes {
-            return Err("input_byte_limit");
-        }
-        Ok(bytes)
-    }
-    fn with_latest(text: &str) -> Decoded<'static> {
-        let mut v = view();
-        v.prompt.as_mut().unwrap().messages[2].1 = text.to_string().into();
-        v
-    }
-    const ESCAPES: &str = "a \"quoted\" word\nnext\tline \\ back \u{1}\u{1f} del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
-    #[test]
-    fn classification_request_bytes_equal_the_json_tree_encoding() {
-        let mut cfg = config();
-        cfg.tiers[0].examples = vec![ESCAPES.into(), String::new()];
-        cfg.tiers[1].description = ESCAPES.into();
-        for text in [ESCAPES, "latest", &ESCAPES.repeat(40)] {
-            let v = with_latest(text);
-            let want = oracle(&v, &cfg).unwrap();
-            assert_eq!(payload(&v, &cfg).unwrap(), want, "text {text:?}");
-        }
-    }
-    #[test]
-    fn classification_request_at_the_bound_is_admitted_and_one_byte_more_refused() {
-        let mut cfg = config();
-        let v = with_latest(ESCAPES);
-        let exact = oracle(&v, &cfg).unwrap();
-        cfg.max_input_bytes = exact.len();
-        assert_eq!(payload(&v, &cfg).unwrap(), exact);
-        cfg.max_input_bytes = exact.len() - 1;
-        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
-    }
-    #[test]
-    fn classification_request_under_the_bound_raw_but_over_it_escaped_is_refused() {
-        let mut cfg = config();
-        // Each control byte is one byte raw and six (`\u0001`) encoded.
-        let text = "\u{1}".repeat(1_000);
-        let v = with_latest(&text);
-        let raw = "assistant".len() + "context".len() + "user".len() + text.len();
-        cfg.max_input_bytes = raw + 200;
-        assert_eq!(oracle(&v, &cfg), Err("input_byte_limit"));
-        assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
-        // The writer never holds more than its bound, however the encoding grows.
-        let selected = &v.prompt.as_ref().unwrap().messages[1..=2];
-        let request = ChildRequest {
-            messages: Messages(selected),
-            model: &cfg.classifier_model,
-            tiers: Tiers(&cfg.tiers),
-            version: 1,
-        };
-        for start in [0, 1, 64, raw] {
-            let mut out = Bounded {
-                buf: Vec::with_capacity(start),
-                cap: cfg.max_input_bytes,
-            };
-            let err = serde_json::to_writer(&mut out, &request).unwrap_err();
-            assert!(err.is_io());
-            assert!(out.buf.capacity() <= cfg.max_input_bytes.max(start));
-            assert!(out.buf.len() <= cfg.max_input_bytes);
-        }
-    }
-}
-
-/// W8: the tiers text is fixed for the life of an instance, so a request's payload encodes only its
-/// messages after the tail built once at open, and the bytes sent are the full request's.
-#[cfg(test)]
-mod payload_cost_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn many_tiers() -> Config {
-        let tiers: Vec<_> = (0..32)
-            .map(|t| {
-                json!({
-                    "label": format!("tier-{t}"),
-                    "description": format!("tier {t} \"quoted\""),
-                    "examples": (0..16).map(|e| format!("example {e} of {t}")).collect::<Vec<_>>(),
-                    "candidates": [format!("model-{t}")],
-                })
-            })
-            .collect();
-        Config::parse(
-            &json!({"classifier_model":"classifier","max_input_bytes":65_536,"tiers":tiers})
-                .to_string(),
-        )
-        .unwrap()
-    }
-
-    fn view() -> Decoded<'static> {
-        use busbar_contract::abi::sdk::hook::Prompt;
-        use busbar_contract::signal::{Signal, SignalBag, SignalValue};
-        let mut signals = SignalBag::new();
-        signals.push(Signal::RequestTextComplete, SignalValue::Bool(true));
-        Decoded {
-            request_id: 1,
-            pool: "pool".into(),
-            ingress_dialect: "text".into(),
-            message_count: 1,
-            total_chars: 5,
-            max_tokens: None,
-            has_tools: false,
-            stream: false,
-            signals,
-            prompt: Some(Prompt {
-                system: None,
-                messages: vec![("user".into(), "hello \"there\"\n".into())],
-                body: None,
-            }),
-            user: None,
-            candidates: vec![],
-            budget_remaining: None,
-            budget: vec![],
-            session: None,
-        }
-    }
-
-    /// The bytes the classifier child has always been sent for this view.
-    fn reference(view: &Decoded<'_>, cfg: &Config) -> Vec<u8> {
-        let prompt = view.prompt.as_ref().unwrap();
-        let messages: Vec<_> = prompt
-            .messages
-            .iter()
-            .map(|(role, text)| json!({"role":role,"text":text}))
-            .collect();
-        let tiers: Vec<_> = cfg
-            .tiers
-            .iter()
-            .map(|t| json!({"label":t.label,"description":t.description,"examples":t.examples}))
-            .collect();
-        serde_json::to_vec(
-            &json!({"version":1,"model":cfg.classifier_model,"messages":messages,"tiers":tiers}),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn complexity_payload_bytes_are_unchanged() {
-        let (cfg, view) = (many_tiers(), view());
-        let mut tail = Vec::new();
-        payload_tail(&cfg, &mut tail).unwrap();
-        assert!(tail.starts_with(br#","model":"#));
-        assert_eq!(
-            payload_with_tail(&view, &cfg, &tail).unwrap(),
-            reference(&view, &cfg)
-        );
-        assert_eq!(payload(&view, &cfg).unwrap(), reference(&view, &cfg));
-    }
+    Ok(w)
 }
