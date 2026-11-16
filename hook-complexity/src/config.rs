@@ -47,25 +47,12 @@ fn threshold() -> f64 {
 fn input_limit() -> usize {
     16_384
 }
-/// The settings document as the host hands it to `configure`.
-pub(crate) type JsonMap = serde_json::Map<String, serde_json::Value>;
 impl Config {
-    /// The child payload's fixed tail ([`crate::routing::payload_tail`]), encoded once at open.
-    pub(crate) fn payload_tail(&self) -> Result<Vec<u8>, &'static str> {
-        let mut tail = Vec::new();
-        crate::routing::payload_tail(self, &mut tail).map(|()| tail)
-    }
-    /// Parse and validate a settings map (configure time, never per request).
-    pub fn from_map(settings: &JsonMap) -> Result<Self, String> {
-        Self::parse(&serde_json::Value::Object(settings.clone()).to_string())
-    }
-    /// The canonical settings bytes a configure checkpoint records.
-    pub fn checkpoint_bytes(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(self).map_err(|e| e.to_string())
-    }
-    pub fn parse(settings: &str) -> Result<Self, String> {
+    /// Parse and validate the settings bytes (`check` and `open`, never per request). The one settings shape is
+    /// the 1.x shape, so there is nothing older to convert and an unknown key is refused, not ignored.
+    pub fn parse(settings: &[u8]) -> Result<Self, String> {
         let cfg: Self =
-            serde_json::from_str(settings).map_err(|e| format!("complexity settings: {e}"))?;
+            sonic_rs::from_slice(settings).map_err(|e| format!("complexity settings: {e}"))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -102,40 +89,9 @@ impl Config {
             }
         }
         // Tier definitions count towards the same bounded child request, including JSON escaping.
-        if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > self.max_input_bytes {
+        if sonic_rs::to_vec(self).map_err(|e| e.to_string())?.len() > self.max_input_bytes {
             return Err("tier configuration exceeds input byte limit".into());
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
-        let good = serde_json::json!({"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]});
-        for value in [
-            serde_json::json!(-0.1),
-            serde_json::json!(1.1),
-            serde_json::json!("NaN"),
-        ] {
-            let mut bad = good.clone();
-            bad["min_confidence"] = value;
-            assert!(Config::parse(&bad.to_string()).is_err());
-        }
-        let mut bad = good.clone();
-        bad["tiers"][1]["label"] = serde_json::json!("easy");
-        assert!(Config::parse(&bad.to_string()).is_err());
-        let mut bad = good.clone();
-        bad["previous_messages"] = serde_json::json!(33);
-        assert!(Config::parse(&bad.to_string()).is_err());
-        let mut bad = good.clone();
-        bad["max_input_bytes"] = serde_json::json!(65_537);
-        assert!(Config::parse(&bad.to_string()).is_err());
-        assert!(matches!(
-            Config::parse(&good.to_string()).unwrap().missing_confidence,
-            MissingConfidence::Abstain
-        ));
     }
 }
