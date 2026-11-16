@@ -36,10 +36,14 @@ busbar-contract = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 # The test build of this crate carries its dropped-in door (see `[features]`).
 busbar-hook-complexity-plugin = { path = ".", features = ["dropped-in"] }
-# The conformance tests load the linked door and dlopen the built cdylib over busbar's REAL loader:
-# dev-only, never in the shipped artifact. Ordinary integration tests exercise the actual doors.
+# STILL NEEDED ONLY by the tests left unported (tests/door.rs, tests/alloc.rs, tests/conformance.rs: they
+# cross raw frames; the rows each needs are in the MR). Drop this row (and the contract test-seal row once
+# the facade supplies a caller binding) when those land. Dev-only, never in the shipped artifact.
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The safe test host (SDK-SAFE-TEST-HOST): the facade every ported test drives a plugin through.
+busbar-plugin-test = { workspace = true }
 serde_json = { workspace = true }
+# `test-seal` gives `services::test_caller_binding()`, which `Host::new` takes (the facade cannot supply it).
 busbar-contract = { workspace = true, features = ["test-seal"] }
 
 # Actual product input used by the Decisions-owned assembled confidence-routing cell.
