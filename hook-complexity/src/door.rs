@@ -37,14 +37,9 @@ pub(crate) trait Child {
 pub(crate) struct HostChild;
 
 impl Child for HostChild {
-    fn ask<'a>(
-        &'a self,
-        payload: &'a [u8],
-    ) -> impl Future<Output = Result<Vec<u8>, &'static str>> + Send + 'a {
-        async move {
-            let _ = payload;
-            Err("child_dispatch_unavailable")
-        }
+    async fn ask<'a>(&'a self, payload: &'a [u8]) -> Result<Vec<u8>, &'static str> {
+        let _ = payload;
+        Err("child_dispatch_unavailable")
     }
 }
 
