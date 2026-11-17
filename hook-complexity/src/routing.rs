@@ -154,7 +154,7 @@ impl Bounded {
         let bytes = s.as_bytes();
         let mut start = 0;
         for (at, &b) in bytes.iter().enumerate() {
-            let mut unicode = [0u8; 6];
+            let unicode;
             let escape: &[u8] = match b {
                 b'"' => br#"\""#,
                 b'\\' => br"\\",
