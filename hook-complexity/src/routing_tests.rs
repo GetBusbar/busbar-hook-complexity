@@ -191,3 +191,21 @@ fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() 
     assert_eq!(v.verb, VERB_ABSTAIN);
     assert!(recs.next().is_none());
 }
+
+#[test]
+fn priority_boundary_indices_keep_a_flat_order_body() {
+    for indices in [vec![], vec![u32::MAX], vec![0, u32::MAX, 1]] {
+        let out = reply(&Verdict::Prioritize(indices.clone())).unwrap();
+        let mut records = Records::new(out.as_bytes());
+        let head = records.next().unwrap().unwrap();
+        assert_eq!(head.tag, tag::VERDICT);
+        let verdict: VerdictRec = head.pod().unwrap();
+        assert_eq!((verdict.verb, verdict.reject_status), (VERB_PRIORITIZE, 0));
+        let order = records.next().unwrap().unwrap();
+        assert_eq!(order.tag, tag::ORDER);
+        let expected: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        assert_eq!(order.body, expected);
+        assert!(records.next().is_none());
+        assert_eq!(out.as_bytes().len() % 8, 0);
+    }
+}
