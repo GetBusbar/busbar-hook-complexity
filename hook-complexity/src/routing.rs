@@ -382,11 +382,12 @@ pub(crate) fn reply(verdict: &Verdict) -> Result<Reply, Full> {
                     reject_status: 0,
                 },
             )?;
-            let mut indices = Vec::with_capacity(order.len() * 4);
-            for index in order {
-                indices.extend_from_slice(&index.to_le_bytes());
-            }
-            w.put(tag::ORDER, &indices)?;
+            w.put_u32s(tag::ORDER, |words| {
+                for index in order {
+                    words.push(*index)?;
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(w)
