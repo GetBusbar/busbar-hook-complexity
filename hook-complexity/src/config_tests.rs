@@ -26,10 +26,31 @@ fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
     ] {
         assert!(refused(&bad), "{bad}");
     }
-    assert_eq!(
-        Config::parse(GOOD.as_bytes()).unwrap().missing_confidence,
+    assert!(matches!(
+        Config::parse(GOOD.as_bytes()).unwrap().0.missing_confidence,
         MissingConfidence::Abstain
+    ));
+}
+
+/// The bound counts what every request carries (the model and each tier's label, description and examples), not
+/// the candidate selectors, which never leave the hook.
+#[test]
+fn the_input_bound_counts_what_a_request_carries_not_the_candidates() {
+    let selectors: Vec<String> = (0..40)
+        .map(|n| format!(r#""candidate-number-{n:02}""#))
+        .collect();
+    let wide = with(r#""max_input_bytes":256"#).replace(
+        r#""candidates":["small"]"#,
+        &format!(r#""candidates":[{}]"#, selectors.join(",")),
     );
+    assert!(wide.len() > 256, "the settings alone are past the bound");
+    let (_, tail) = Config::parse(wide.as_bytes()).unwrap();
+    assert!(tail.len() <= 256 && !tail.windows(9).any(|w| w == b"candidate"));
+    let long = with(r#""max_input_bytes":256"#).replace(
+        r#""description":"simple""#,
+        &format!(r#""description":"{}""#, "d".repeat(300)),
+    );
+    assert!(refused(&long));
 }
 
 #[test]
