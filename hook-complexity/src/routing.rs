@@ -2,42 +2,57 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The pure half of the hook: the child request built from the view, the classifier's answer judged against
-//! the settings, and the verdict records written back (IF §8.4). Nothing here touches the host.
+//! the settings, and the answer records written (IF §8.4). Nothing here touches the host.
 
 use crate::config::{Config, MissingConfidence, Tier};
-use busbar_plugin_abi::fail::fact::{PJ_TEXT_COMPLETE, PJ_TOOL_COUNT};
 use busbar_plugin_abi::hook::{
-    tag, CandidateRec, Verdict as VerdictRec, VERB_ABSTAIN, VERB_PRIORITIZE,
+    tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
 };
-use busbar_plugin_abi::records::{tag as generic, FactRec, Full, Records, Reply, Writer};
-use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use busbar_plugin_abi::records::{
+    tag as generic, FactTextRec, Full, Records, Reply, Scratch, Writer,
+};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
+use std::fmt;
+use std::ops::RangeInclusive;
 
-/// What the hook answers: no opinion (and why), or the candidates of the chosen tier, in view order.
-pub(crate) enum Verdict {
-    Abstain(&'static str),
-    Prioritize(Vec<u32>),
+/// The hook's answer records and, when they say ABSTAIN, why (for the log; the reason goes no further).
+pub(crate) struct Answer {
+    pub records: Reply,
+    pub abstained: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Classification {
+struct Classification<'a> {
     version: u32,
-    label: String,
+    #[serde(borrow)]
+    label: Cow<'a, str>,
     confidence: Option<f64>,
     probabilities: Option<BTreeMap<String, f64>>,
-    source: String,
-    schema: String,
+    #[serde(borrow)]
+    source: Cow<'a, str>,
+    #[serde(borrow)]
+    schema: Cow<'a, str>,
 }
 
-/// The parts of the view this hook reads: the projection facts and the one CONVERSATION document.
+/// The content document type this hook reads: the hook view's CONTENT is read only when the view states this
+/// type (`S_CONTENT_TYPE`, the type the projecting plane declares). Its shape is `{"messages": [{"role":
+/// "user"|"assistant", "content": <text>}, ..]}`; any other type is not this hook's to read, and it abstains.
+pub(crate) const READS_CONTENT_TYPE: &str = "conversation1";
+/// The projection fields (`P_FIELD`, decimal text) this hook reads beside that document: the count of tools
+/// the request declares, and `1` when the document holds the request's whole text.
+pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
+pub(crate) const FIELD_TEXT_COMPLETE: &str = "request_text_complete";
+
+/// The parts of the view this hook reads: two projection fields, the content type and the content document.
 struct View<'a> {
     tool_count: u64,
     text_complete: bool,
-    conversation: Option<&'a [u8]>,
+    content_type: Option<&'a str>,
+    content: Option<&'a [u8]>,
 }
 
 impl<'a> View<'a> {
@@ -45,20 +60,30 @@ impl<'a> View<'a> {
         let mut view = View {
             tool_count: 0,
             text_complete: false,
-            conversation: None,
+            content_type: None,
+            content: None,
         };
         for rec in Records::new(bytes) {
             let rec = rec.map_err(|_| "view_malformed")?;
             match rec.tag {
-                generic::FACT => {
-                    let fact: FactRec = rec.pod().map_err(|_| "view_malformed")?;
-                    match fact.key {
-                        PJ_TOOL_COUNT => view.tool_count = fact.value,
-                        PJ_TEXT_COMPLETE => view.text_complete = fact.value == 1,
+                generic::FACT_TEXT => {
+                    let (head, text) = rec
+                        .pod_tail::<FactTextRec>()
+                        .map_err(|_| "view_malformed")?;
+                    if head.key == S_CONTENT_TYPE {
+                        view.content_type =
+                            Some(std::str::from_utf8(text).map_err(|_| "view_malformed")?);
+                    }
+                }
+                tag::P_FIELD => {
+                    let (key, value) = rec.pair().map_err(|_| "view_malformed")?;
+                    match key {
+                        FIELD_TOOL_COUNT => view.tool_count = decimal(value)?,
+                        FIELD_TEXT_COMPLETE => view.text_complete = decimal(value)? == 1,
                         _ => {}
                     }
                 }
-                generic::CONVERSATION => view.conversation = Some(rec.body),
+                tag::CONTENT => view.content = Some(rec.body),
                 _ => {}
             }
         }
@@ -66,178 +91,285 @@ impl<'a> View<'a> {
     }
 }
 
-/// The generic CONVERSATION document (IF §3): only what the classifier request needs.
-#[derive(Deserialize)]
-struct Conversation<'a> {
-    #[serde(borrow, default)]
-    messages: Vec<Message<'a>>,
+/// A projection field's decimal text; anything else is a malformed view.
+fn decimal(value: &[u8]) -> Result<u64, &'static str> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or("view_malformed")
 }
 
-#[derive(Deserialize)]
-struct Message<'a> {
-    #[serde(borrow)]
-    role: Cow<'a, str>,
-    content: Content<'a>,
-}
+/// Why a conversation cannot be asked about: a shape this hook does not read.
+const UNSUPPORTED: &str = "unsupported_message_projection";
+/// Why a request is not sent: it does not fit the configured bound.
+const TOO_LARGE: &str = "input_byte_limit";
 
-/// A message's content: plain text, or anything else (an array of parts), which this hook refuses.
-enum Content<'a> {
-    Text(Cow<'a, str>),
+/// A member name of the content document ([`READS_CONTENT_TYPE`]): the three this hook reads, or any other.
+enum Key {
+    Messages,
+    Role,
+    Content,
     Other,
 }
 
-impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
+impl<'de> Deserialize<'de> for Key {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Reader<'a>(PhantomData<&'a ()>);
-        impl<'de: 'a, 'a> Visitor<'de> for Reader<'a> {
-            type Value = Content<'a>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string or an array of parts")
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Key;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a member name")
             }
-            fn visit_borrowed_str<E: serde::de::Error>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(Content::Text(Cow::Borrowed(v)))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Content::Text(Cow::Owned(v.to_owned())))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Content::Other)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Content::Other)
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Key, E> {
+                Ok(match v {
+                    "messages" => Key::Messages,
+                    "role" => Key::Role,
+                    "content" => Key::Content,
+                    _ => Key::Other,
+                })
             }
         }
-        d.deserialize_any(Reader(PhantomData))
+        d.deserialize_identifier(Name)
+    }
+}
+
+/// Where in the document a [`Reader`] is.
+#[derive(Clone, Copy)]
+enum At {
+    Document,
+    Messages,
+    Message,
+    Role,
+    Content,
+}
+
+/// What one read of the document keeps. The document is read twice and no message is copied out of it: the
+/// first read finds the last `user` message, the second writes the window that ends there into the request.
+struct Scan<'o> {
+    /// The request (second read only) and the indices of the messages it takes.
+    out: Option<&'o mut Scratch>,
+    window: RangeInclusive<usize>,
+    /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
+    index: usize,
+    seen: u8,
+    last_user: Option<usize>,
+    /// The first reason the request cannot be made.
+    refused: Option<&'static str>,
+}
+
+impl<'o> Scan<'o> {
+    /// The reader for the value at `at`.
+    fn at(&mut self, at: At) -> Reader<'_, 'o> {
+        Reader { at, scan: self }
+    }
+    fn refuse(&mut self, reason: &'static str) {
+        self.refused.get_or_insert(reason);
+    }
+    fn put(&mut self, bytes: &[u8]) {
+        if let (None, Some(out)) = (self.refused, self.out.as_deref_mut()) {
+            if out.put(bytes).is_err() {
+                self.refused = Some(TOO_LARGE);
+            }
+        }
+    }
+    /// Something other than text where this hook reads text. Message content in parts is a shape the document
+    /// may hold; it is refused only in a message the request takes.
+    fn other(&mut self, at: At) {
+        if !matches!(at, At::Content) || self.out.is_some() {
+            self.refuse(UNSUPPORTED);
+        }
+    }
+}
+
+struct Reader<'s, 'o> {
+    at: At,
+    scan: &'s mut Scan<'o>,
+}
+
+impl<'de> DeserializeSeed<'de> for Reader<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Reader<'_, '_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a conversation document")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Reader { at, scan } = self;
+        match at {
+            At::Document => {
+                let mut found = false;
+                while let Some(key) = map.next_key::<Key>()? {
+                    if !matches!(key, Key::Messages) {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    if std::mem::replace(&mut found, true) {
+                        scan.refuse(UNSUPPORTED);
+                    }
+                    map.next_value_seed(scan.at(At::Messages))?;
+                }
+            }
+            At::Message => {
+                scan.seen = 0;
+                if scan.index > *scan.window.start() {
+                    scan.put(b",");
+                }
+                scan.put(b"{");
+                while let Some(key) = map.next_key::<Key>()? {
+                    let (at, bit) = match key {
+                        Key::Role => (At::Role, 1),
+                        Key::Content => (At::Content, 2),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    if scan.seen & bit != 0 {
+                        scan.refuse(UNSUPPORTED);
+                    }
+                    if scan.seen != 0 {
+                        scan.put(b",");
+                    }
+                    scan.seen |= bit;
+                    scan.put(if bit == 1 {
+                        br#""role":"#
+                    } else {
+                        br#""text":"#
+                    });
+                    map.next_value_seed(scan.at(at))?;
+                }
+                if scan.seen != 3 {
+                    scan.refuse(UNSUPPORTED);
+                }
+                scan.put(b"}");
+                scan.index += 1;
+            }
+            _ => {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                scan.other(at);
+            }
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Reader { at, scan } = self;
+        if !matches!(at, At::Messages) {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            scan.other(at);
+            return Ok(());
+        }
+        loop {
+            // The second read passes over the messages outside the window without decoding them.
+            let more = if scan.out.is_some() && !scan.window.contains(&scan.index) {
+                scan.index += 1;
+                seq.next_element::<IgnoredAny>()?.is_some()
+            } else {
+                seq.next_element_seed(scan.at(At::Message))?.is_some()
+            };
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+        let Reader { at, scan } = self;
+        let asked = match at {
+            At::Role => {
+                if v == "user" {
+                    scan.last_user = Some(scan.index);
+                }
+                matches!(v, "user" | "assistant")
+            }
+            At::Content => !v.is_empty(),
+            _ => {
+                scan.refuse(UNSUPPORTED);
+                return Ok(());
+            }
+        };
+        // Only the second read writes, and only a message the request takes reaches it here.
+        if scan.out.is_some() {
+            if !asked {
+                scan.refuse(UNSUPPORTED);
+            }
+            string(v, &mut |bytes| scan.put(bytes));
+        }
+        Ok(())
+    }
+}
+
+/// One read of `document`: the index of its last `user` message, or the reason it cannot be asked about.
+fn read(
+    document: &str,
+    out: Option<&mut Scratch>,
+    window: RangeInclusive<usize>,
+) -> Result<Option<usize>, &'static str> {
+    let mut scan = Scan {
+        out,
+        window,
+        index: 0,
+        seen: 0,
+        last_user: None,
+        refused: None,
+    };
+    let mut de = sonic_rs::Deserializer::from_str(document);
+    scan.at(At::Document)
+        .deserialize(&mut de)
+        .and_then(|()| de.end())
+        .map_err(|_| UNSUPPORTED)?;
+    match scan.refused {
+        Some(reason) => Err(reason),
+        None => Ok(scan.last_user),
     }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// A writer that refuses, before copying, any byte past `cap`, and never holds more than `cap`.
-pub(crate) struct Bounded {
-    pub(crate) buf: Vec<u8>,
-    cap: usize,
-}
-
-impl Bounded {
-    pub(crate) fn new(reserve: usize, cap: usize) -> Self {
-        Bounded {
-            buf: Vec::with_capacity(reserve.min(cap)),
-            cap,
-        }
-    }
-    fn raw(&mut self, data: &[u8]) -> Result<(), &'static str> {
-        let needed = self.buf.len() + data.len();
-        if needed > self.cap {
-            return Err("input_byte_limit");
-        }
-        if needed > self.buf.capacity() {
-            let grown = self
-                .buf
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(self.cap);
-            self.buf.reserve_exact(grown - self.buf.len());
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
-    }
-    /// One JSON string, escaped as JSON requires and no more: `"`, `\`, and the control bytes below 0x20.
-    pub(crate) fn string(&mut self, s: &str) -> Result<(), &'static str> {
-        self.raw(b"\"")?;
-        let bytes = s.as_bytes();
-        let mut start = 0;
-        for (at, &b) in bytes.iter().enumerate() {
-            let unicode;
-            let escape: &[u8] = match b {
-                b'"' => br#"\""#,
-                b'\\' => br"\\",
-                0x08 => br"\b",
-                0x0c => br"\f",
-                b'\n' => br"\n",
-                b'\r' => br"\r",
-                b'\t' => br"\t",
-                0..=0x1f => {
-                    unicode = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[usize::from(b >> 4)],
-                        HEX[usize::from(b & 15)],
-                    ];
-                    &unicode
-                }
-                _ => continue,
-            };
-            self.raw(&bytes[start..at])?;
-            self.raw(escape)?;
-            start = at + 1;
-        }
-        self.raw(&bytes[start..])?;
-        self.raw(b"\"")
-    }
-}
-
-/// The serialised part of every request that is fixed for an instance: the classifier model, the tiers and the
-/// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once at
-/// open (settings are immutable per instance), so a request encodes only its messages.
-pub(crate) fn payload_tail(cfg: &Config) -> Vec<u8> {
-    let fixed: usize = cfg
-        .tiers
-        .iter()
-        .map(|t| {
-            48 + t.label.len()
-                + t.description.len()
-                + t.examples.iter().map(|e| e.len() + 3).sum::<usize>()
-        })
-        .sum();
-    let mut out = Bounded::new(
-        64 + cfg.classifier_model.len() + fixed + fixed / 8,
-        usize::MAX,
-    );
-    // The bound is usize::MAX, so the writes cannot refuse.
-    let _ = write_tail(&mut out, cfg);
-    out.buf
-}
-
-fn write_tail(out: &mut Bounded, cfg: &Config) -> Result<(), &'static str> {
-    out.raw(br#","model":"#)?;
-    out.string(&cfg.classifier_model)?;
-    out.raw(br#","tiers":["#)?;
-    for (at, tier) in cfg.tiers.iter().enumerate() {
-        if at > 0 {
-            out.raw(b",")?;
-        }
-        out.raw(br#"{"description":"#)?;
-        out.string(&tier.description)?;
-        out.raw(br#","examples":["#)?;
-        for (n, example) in tier.examples.iter().enumerate() {
-            if n > 0 {
-                out.raw(b",")?;
+/// One JSON string through `put`, escaped as JSON requires and no more: `"`, `\`, and the control bytes below
+/// 0x20.
+pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
+    put(b"\"");
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (at, &b) in bytes.iter().enumerate() {
+        let unicode;
+        let escape: &[u8] = match b {
+            b'"' => br#"\""#,
+            b'\\' => br"\\",
+            0x08 => br"\b",
+            0x0c => br"\f",
+            b'\n' => br"\n",
+            b'\r' => br"\r",
+            b'\t' => br"\t",
+            0..=0x1f => {
+                unicode = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 15)],
+                ];
+                &unicode
             }
-            out.string(example)?;
-        }
-        out.raw(br#"],"label":"#)?;
-        out.string(&tier.label)?;
-        out.raw(b"}")?;
+            _ => continue,
+        };
+        put(&bytes[start..at]);
+        put(escape);
+        start = at + 1;
     }
-    out.raw(br#"],"version":1}"#)
+    put(&bytes[start..]);
+    put(b"\"");
 }
 
-/// The child request for `view`: its selected messages, then `tail` ([`payload_tail`]). An `Err` is the reason
+/// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
+/// holds more than `max_input_bytes` and is wiped when the caller finishes or drops it. An `Err` is the reason
 /// the hook abstains without asking the classifier.
-pub(crate) fn payload_from_view(
-    view: &[u8],
-    cfg: &Config,
-    tail: &[u8],
-) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch, &'static str> {
     let view = View::read(view)?;
     if view.tool_count != 0 {
         return Err("unsupported_tool_projection");
@@ -245,57 +377,31 @@ pub(crate) fn payload_from_view(
     if !view.text_complete {
         return Err("incomplete_text_projection");
     }
-    let document = view.conversation.ok_or("prompt_not_granted")?;
-    let conversation: Conversation<'_> =
-        sonic_rs::from_slice(document).map_err(|_| "unsupported_message_projection")?;
-    let messages = &conversation.messages;
-    let last = messages
-        .iter()
-        .rposition(|m| m.role == "user")
-        .ok_or("missing_user_request")?;
-    let selected = &messages[last.saturating_sub(cfg.previous_messages)..=last];
-    // The encoding is never shorter than the selected text, so a request whose text alone is past the bound is
-    // refused before anything is allocated or encoded.
-    let mut raw = 0;
-    for m in selected {
-        match &m.content {
-            Content::Text(text) if !text.is_empty() && matches!(&*m.role, "user" | "assistant") => {
-                raw += m.role.len() + text.len();
-            }
-            _ => return Err("unsupported_message_projection"),
-        }
+    let document = view.content.ok_or("prompt_not_granted")?;
+    if view.content_type != Some(READS_CONTENT_TYPE) {
+        return Err("unsupported_content_type");
     }
-    if raw > cfg.max_input_bytes {
-        return Err("input_byte_limit");
-    }
-    // Room for the text, the fixed structure and the escapes prose carries (quotes, newlines).
-    let reserve = raw + raw / 8 + tail.len() + selected.len() * 32 + 16;
-    let mut out = Bounded::new(reserve, cfg.max_input_bytes);
-    out.raw(br#"{"messages":["#)?;
-    for (at, m) in selected.iter().enumerate() {
-        let Content::Text(text) = &m.content else {
-            return Err("unsupported_message_projection");
-        };
-        if at > 0 {
-            out.raw(b",")?;
-        }
-        out.raw(br#"{"role":"#)?;
-        out.string(&m.role)?;
-        out.raw(br#","text":"#)?;
-        out.string(text)?;
-        out.raw(b"}")?;
-    }
-    out.raw(b"]")?;
-    out.raw(tail)?;
-    Ok(out.buf)
+    let document = std::str::from_utf8(document).map_err(|_| UNSUPPORTED)?;
+    let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
+    // The window's encoding is never longer than the document it is read from, so this block does not grow.
+    let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
+    let mut out = Reply::with_capacity(room)
+        .into_scratch(cfg.max_input_bytes)
+        .map_err(|_| TOO_LARGE)?;
+    out.put(br#"{"messages":["#).map_err(|_| TOO_LARGE)?;
+    let first = last.saturating_sub(cfg.previous_messages);
+    read(document, Some(&mut out), first..=last)?;
+    out.put(b"]").map_err(|_| TOO_LARGE)?;
+    out.put(tail).map_err(|_| TOO_LARGE)?;
+    Ok(out)
 }
 
 /// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
 pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
-    let value: Classification = sonic_rs::from_slice(bytes).map_err(|_| "malformed_result")?;
+    let value: Classification<'_> = sonic_rs::from_slice(bytes).map_err(|_| "malformed_result")?;
     if value.version != 1
         || !matches!(
-            (value.source.as_str(), value.schema.as_str()),
+            (&*value.source, &*value.schema),
             ("jev", "jev-choice-v1") | ("nanojev", "nanojev-choice-v1")
         )
     {
@@ -321,7 +427,7 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         }
         if probabilities
             .values()
-            .any(|p| *p > probabilities[&value.label])
+            .any(|p| *p > probabilities[&*value.label])
         {
             return Err("choice_contradicts_probabilities");
         }
@@ -336,59 +442,73 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
     }
 }
 
-/// The view's candidates the tier authorises, by their `index`, in view order. Never invents a candidate.
-pub(crate) fn verdict(view: &[u8], tier: &Tier) -> Verdict {
-    let mut order = Vec::new();
-    for rec in Records::new(view) {
+/// The `index` of each candidate of `view` whose member `tier` names, in view order; `Err` where the view is
+/// malformed.
+fn authorised<'v>(view: &'v [u8], tier: &'v Tier) -> impl Iterator<Item = Result<u32, ()>> + 'v {
+    Records::new(view).filter_map(move |rec| {
         let Ok(rec) = rec else {
-            return Verdict::Abstain("view_malformed");
+            return Some(Err(()));
         };
         if rec.tag != tag::CANDIDATE {
-            continue;
+            return None;
         }
-        let Ok((candidate, tail)) = rec.pod_tail::<CandidateRec>() else {
-            return Verdict::Abstain("view_malformed");
+        let Ok((candidate, nested)) = rec.pod_tail::<CandidateRec>() else {
+            return Some(Err(()));
         };
-        let model = Records::new(tail)
+        let member = Records::new(nested)
             .filter_map(Result::ok)
-            .find(|r| r.tag == tag::C_MODEL)
+            .find(|r| r.tag == tag::C_MEMBER)
             .and_then(|r| r.text().ok());
-        if model.is_some_and(|m| tier.candidates.iter().any(|c| c == m)) {
-            order.push(candidate.index);
-        }
-    }
-    if order.is_empty() {
-        return Verdict::Abstain("no_authorized_candidates");
-    }
-    Verdict::Prioritize(order)
+        member
+            .is_some_and(|m| tier.candidates.iter().any(|c| c == m))
+            .then_some(Ok(candidate.index))
+    })
 }
 
-/// The answer records: VERDICT, then ORDER (u32 LE indices) for a preference.
-pub(crate) fn reply(verdict: &Verdict) -> Result<Reply, Full> {
-    let mut w = Reply::with_capacity(64);
-    match verdict {
-        Verdict::Abstain(_) => w.put_pod(
-            tag::VERDICT,
-            &VerdictRec {
-                verb: VERB_ABSTAIN,
-                reject_status: 0,
-            },
-        )?,
-        Verdict::Prioritize(order) => {
-            w.put_pod(
-                tag::VERDICT,
-                &VerdictRec {
-                    verb: VERB_PRIORITIZE,
-                    reject_status: 0,
-                },
-            )?;
-            w.put_u32s(tag::ORDER, |words| {
-                for index in order {
-                    words.push(*index)?;
-                }
-                Ok(())
-            })?;
+/// The answer for the chosen `tier`, written into `w`: VERDICT (PRIORITIZE), then ORDER, the u32 LE indices of
+/// the view's candidates the tier authorises, in view order. It never invents a candidate: a malformed view or
+/// a tier that authorises none is an abstain. The view is read twice (checked, then written) and none of it is
+/// kept.
+pub(crate) fn prefer(mut w: Reply, view: &[u8], tier: &Tier) -> Result<Answer, Full> {
+    let mut any = false;
+    for index in authorised(view, tier) {
+        if index.is_err() {
+            return abstain(w, "view_malformed");
         }
+        any = true;
     }
-    Ok(w)
+    if !any {
+        return abstain(w, "no_authorized_candidates");
+    }
+    w.put_pod(
+        tag::VERDICT,
+        &Verdict {
+            verb: VERB_PRIORITIZE,
+            reject_status: 0,
+        },
+    )?;
+    w.put_u32s(tag::ORDER, |words| {
+        authorised(view, tier)
+            .filter_map(Result::ok)
+            .try_for_each(|index| words.push(index))
+    })?;
+    Ok(Answer {
+        records: w,
+        abstained: None,
+    })
+}
+
+/// The ABSTAIN answer, written into `w` (VERDICT alone), and why.
+pub(crate) fn abstain(mut w: Reply, reason: &'static str) -> Result<Answer, Full> {
+    w.put_pod(
+        tag::VERDICT,
+        &Verdict {
+            verb: VERB_ABSTAIN,
+            reject_status: 0,
+        },
+    )?;
+    Ok(Answer {
+        records: w,
+        abstained: Some(reason),
+    })
 }
