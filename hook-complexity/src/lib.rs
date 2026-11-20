@@ -46,7 +46,7 @@ pub const ALIAS: &str = "complexity";
 pub use door::PLUGIN;
 
 #[cfg(test)]
-use door::{decide, Child, HostChild};
+use door::{decide, Child};
 #[cfg(test)]
 mod config_tests;
 #[cfg(test)]

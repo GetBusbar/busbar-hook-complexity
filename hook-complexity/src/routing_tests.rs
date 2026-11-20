@@ -2,17 +2,19 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::config::{Config, MissingConfidence};
-use crate::fixture::{conversation, standard, view, SETTINGS};
-use crate::routing::{classify, payload_from_view, payload_tail, reply, verdict, Bounded, Verdict};
-use busbar_plugin_abi::hook::{tag, Verdict as VerdictRec, VERB_ABSTAIN, VERB_PRIORITIZE};
-use busbar_plugin_abi::records::Records;
+use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
+use crate::routing::{
+    abstain, classify, prefer, request, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
+};
+use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
-    Config::parse(SETTINGS.as_bytes()).unwrap()
+    Config::parse(SETTINGS.as_bytes()).unwrap().0
 }
 
 fn payload(view: &[u8], cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    payload_from_view(view, cfg, &payload_tail(cfg))
+    request(view, cfg, &cfg.tail()).map(|request| request.as_bytes().to_vec())
 }
 
 fn answer(confidence: &str) -> Vec<u8> {
@@ -62,7 +64,11 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
         );
     }
     let unknown = br#"{"version":1,"label":"../../arbitrary","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
-    assert_eq!(classify(unknown, &cfg).unwrap_err(), "unknown_tier");
+    assert_eq!(classify(unknown, &cfg).err(), Some("unknown_tier"));
+    // A label the classifier wrote with an escape names the same tier.
+    let escaped =
+        br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
+    assert_eq!(classify(escaped, &cfg).map(|tier| &*tier.label), Ok("easy"));
 }
 
 #[test]
@@ -110,6 +116,101 @@ fn classification_skips_ungranted_incomplete_tool_and_oversize_projections() {
     assert_eq!(payload(&[1, 2, 3], &cfg), Err("view_malformed"));
 }
 
+/// The document is read where it lies: what is outside the window is passed over, and a shape this hook does
+/// not read is refused wherever it is.
+#[test]
+fn classification_reads_the_document_in_place() {
+    let mut cfg = cfg();
+    cfg.previous_messages = 0;
+    let messages = |document: &str| {
+        payload(&view(0, true, Some(document), &[]), &cfg).map(|bytes| {
+            let text = String::from_utf8(bytes).unwrap();
+            text[..text.find(r#","model""#).unwrap()].to_owned()
+        })
+    };
+    // Parts, an unknown role and an empty text outside the window do not matter; unknown members never do.
+    let outside = r#"{"id":7,"messages":[{"role":"user","content":[{"type":"image"}]},{"role":"tool","content":""},{"name":"n","role":"user","content":"y \"z\""},{"role":"assistant","content":"after"}],"more":{}}"#;
+    assert_eq!(
+        messages(outside).unwrap(),
+        r#"{"messages":[{"role":"user","text":"y \"z\""}]"#
+    );
+    // The members of a message are written in the order the document gives them.
+    let swapped = r#"{"messages":[{"content":"y","role":"user"}]}"#;
+    assert_eq!(
+        messages(swapped).unwrap(),
+        r#"{"messages":[{"text":"y","role":"user"}]"#
+    );
+    for malformed in [
+        r#"{"messages":[{"role":"user"}]}"#,
+        r#"{"messages":[{"content":"y"}]}"#,
+        r#"{"messages":[{"role":"user","role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"user","content":null},{"role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":7,"content":"y"},{"role":"user","content":"y"}]}"#,
+        r#"{"messages":{"role":"user","content":"y"}}"#,
+        r#"{"messages":["user"]}"#,
+        r#"{"messages":[],"messages":[{"role":"user","content":"y"}]}"#,
+        r#"[{"role":"user","content":"y"}]"#,
+        r#"{"messages":[{"role":"user","content":"y"}]} trailing"#,
+    ] {
+        assert_eq!(
+            messages(malformed),
+            Err("unsupported_message_projection"),
+            "{malformed}"
+        );
+    }
+    assert_eq!(messages("{}"), Err("missing_user_request"));
+    // A content document whose body is not UTF-8.
+    let mut not_utf8 = Reply::new();
+    not_utf8
+        .put_pair(tag::P_FIELD, FIELD_TEXT_COMPLETE, b"1")
+        .unwrap();
+    not_utf8
+        .put_fact_text(S_CONTENT_TYPE, READS_CONTENT_TYPE)
+        .unwrap();
+    not_utf8.put(tag::CONTENT, &[b'{', 0xff, b'}']).unwrap();
+    assert_eq!(
+        payload(not_utf8.as_bytes(), &cfg),
+        Err("unsupported_message_projection")
+    );
+}
+
+/// OP-H1 (ARCH-X09): the hook reads only the content type it declares, from the generic view. A document the
+/// view states under any other type is not read (abstain), however much it looks like this hook's shape; the
+/// projection fields are the plane's declared text fields; a candidate is named by its member.
+#[test]
+fn classification_reads_only_its_declared_content_type() {
+    let cfg = cfg();
+    let document = conversation(&[("user", "latest")]);
+    let typed = |content_type: Option<&str>| {
+        let mut w = Reply::new();
+        w.put_pair(tag::P_FIELD, FIELD_TEXT_COMPLETE, b"1").unwrap();
+        w.put_pair(tag::P_FIELD, FIELD_TOOL_COUNT, b"0").unwrap();
+        if let Some(content_type) = content_type {
+            w.put_fact_text(S_CONTENT_TYPE, content_type).unwrap();
+        }
+        w.put(tag::CONTENT, document.as_bytes()).unwrap();
+        w.as_bytes().to_vec()
+    };
+    assert!(payload(&typed(Some(READS_CONTENT_TYPE)), &cfg).is_ok());
+    for other in [Some("doc.v1+json"), Some(""), None] {
+        assert_eq!(
+            payload(&typed(other), &cfg),
+            Err("unsupported_content_type"),
+            "{other:?}"
+        );
+    }
+    // A projection field that is not decimal text is a malformed view, never a guess.
+    let mut bad = Reply::new();
+    bad.put_pair(tag::P_FIELD, FIELD_TOOL_COUNT, b"some")
+        .unwrap();
+    assert_eq!(payload(bad.as_bytes(), &cfg), Err("view_malformed"));
+    // The tier's candidates are member names.
+    let tier = cfg.tiers.iter().find(|t| t.label == "hard").unwrap();
+    let members = view(0, true, None, &[(4, "large"), (5, "small")]);
+    let answer = prefer(Reply::new(), &members, tier).unwrap();
+    assert_eq!(order_of(&answer), Some(vec![4]));
+}
+
 const ESCAPES_IN: &str = r#"{"messages":[{"role":"user","content":"a \"quoted\" word\nnext\tline \\ back \u0001\u001f del \u007f café 日本 🎉 </tag>"}]}"#;
 const ESCAPES_OUT: &str = "a \\\"quoted\\\" word\\nnext\\tline \\\\ back \\u0001\\u001f del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
 
@@ -148,64 +249,60 @@ fn classification_request_under_the_bound_raw_but_over_it_escaped_is_refused() {
         payload(&view(0, true, Some(&convo), &[]), &cfg),
         Err("input_byte_limit")
     );
-    // The writer never holds more than its bound, however the encoding grows.
-    for start in [0, 1, 64, 4_096] {
-        let mut out = Bounded::new(start.min(100), 100);
-        assert!(out.string(&"\u{1}".repeat(50)).is_err());
-        assert!(out.buf.len() <= 100);
-        assert!(out.buf.capacity() <= 100);
-    }
 }
 
 #[test]
 fn classification_preference_never_invents_a_candidate() {
     let cfg = cfg();
     let easy = &cfg.tiers[0];
-    assert!(matches!(
-        verdict(&standard(), easy),
-        Verdict::Prioritize(order) if order == [9]
-    ));
+    let chosen = prefer(Reply::new(), &standard(), easy).unwrap();
+    assert_eq!(order_of(&chosen), Some(vec![9]));
+    assert_eq!(chosen.abstained, None);
     let only_large = view(0, true, None, &[(2, "large")]);
-    assert!(matches!(
-        verdict(&only_large, easy),
-        Verdict::Abstain("no_authorized_candidates")
-    ));
+    let none = prefer(Reply::new(), &only_large, easy).unwrap();
+    assert_eq!(none.abstained, Some("no_authorized_candidates"));
+    assert_eq!(order_of(&none), None);
+    let mut cut = standard();
+    cut.truncate(cut.len() - 3);
+    assert_eq!(
+        prefer(Reply::new(), &cut, easy).unwrap().abstained,
+        Some("view_malformed")
+    );
 }
 
 #[test]
 fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
-    let out = reply(&Verdict::Prioritize(vec![9, 2])).unwrap();
-    let mut recs = Records::new(out.as_bytes());
-    let head = recs.next().unwrap().unwrap();
-    assert_eq!(head.tag, tag::VERDICT);
-    let v: VerdictRec = head.pod().unwrap();
-    assert_eq!((v.verb, v.reject_status), (VERB_PRIORITIZE, 0));
-    let order = recs.next().unwrap().unwrap();
+    let cfg = cfg();
+    let both = view(0, true, None, &[(9, "small"), (2, "not-authorized")]);
+    let out = prefer(Reply::new(), &both, &cfg.tiers[0]).unwrap();
+    assert_eq!(order_of(&out), Some(vec![9, 2]));
+    let order = Records::new(out.records.as_bytes())
+        .nth(1)
+        .unwrap()
+        .unwrap();
     assert_eq!(order.tag, tag::ORDER);
     assert_eq!(order.body, [9, 0, 0, 0, 2, 0, 0, 0]);
-    assert!(recs.next().is_none());
 
-    let out = reply(&Verdict::Abstain("low_confidence")).unwrap();
-    let mut recs = Records::new(out.as_bytes());
-    let v: VerdictRec = recs.next().unwrap().unwrap().pod().unwrap();
-    assert_eq!(v.verb, VERB_ABSTAIN);
+    let out = abstain(Reply::new(), "low_confidence").unwrap();
+    assert_eq!(out.abstained, Some("low_confidence"));
+    let mut recs = Records::new(out.records.as_bytes());
+    let v: Verdict = recs.next().unwrap().unwrap().pod().unwrap();
+    assert_eq!((v.verb, v.reject_status), (VERB_ABSTAIN, 0));
     assert!(recs.next().is_none());
 }
 
 #[test]
 fn priority_boundary_indices_keep_a_flat_order_body() {
-    for indices in [vec![], vec![u32::MAX], vec![0, u32::MAX, 1]] {
-        let out = reply(&Verdict::Prioritize(indices.clone())).unwrap();
-        let mut records = Records::new(out.as_bytes());
-        let head = records.next().unwrap().unwrap();
-        assert_eq!(head.tag, tag::VERDICT);
-        let verdict: VerdictRec = head.pod().unwrap();
-        assert_eq!((verdict.verb, verdict.reject_status), (VERB_PRIORITIZE, 0));
-        let order = records.next().unwrap().unwrap();
-        assert_eq!(order.tag, tag::ORDER);
-        let expected: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        assert_eq!(order.body, expected);
-        assert!(records.next().is_none());
-        assert_eq!(out.as_bytes().len() % 8, 0);
+    let cfg = cfg();
+    for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
+        let candidates: Vec<(u32, &str)> = indices.iter().map(|index| (*index, "small")).collect();
+        let out = prefer(
+            Reply::new(),
+            &view(0, true, None, &candidates),
+            &cfg.tiers[0],
+        )
+        .unwrap();
+        assert_eq!(order_of(&out), Some(indices));
+        assert_eq!(out.records.as_bytes().len() % 8, 0);
     }
 }
