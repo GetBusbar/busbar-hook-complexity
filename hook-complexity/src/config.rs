@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use serde::{Deserialize, Serialize};
+use crate::routing::string;
+use serde::Deserialize;
 use std::collections::BTreeSet;
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tier {
     pub label: String,
@@ -12,24 +13,25 @@ pub(crate) struct Tier {
     pub examples: Vec<String>,
     pub candidates: Vec<String>,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MissingConfidence {
     #[default]
     Abstain,
     Accept,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Mode {
+enum Mode {
     #[default]
     Prefer,
 }
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
-    #[serde(default)]
-    pub mode: Mode,
+    /// One value, `prefer`: accepted and checked, never read.
+    #[serde(default, rename = "mode")]
+    _mode: Mode,
     pub classifier_model: String,
     pub tiers: Vec<Tier>,
     #[serde(default = "threshold")]
@@ -48,13 +50,49 @@ fn input_limit() -> usize {
     16_384
 }
 impl Config {
-    /// Parse and validate the settings bytes (`check` and `open`, never per request). The one settings shape is
-    /// the 1.x shape, so there is nothing older to convert and an unknown key is refused, not ignored.
-    pub fn parse(settings: &[u8]) -> Result<Self, String> {
+    /// Parse and validate the settings bytes (`check` and `open`, never per request), and build the part of
+    /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
+    /// nothing older to convert and an unknown key is refused, not ignored.
+    pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
         let cfg: Self =
             sonic_rs::from_slice(settings).map_err(|e| format!("complexity settings: {e}"))?;
         cfg.validate()?;
-        Ok(cfg)
+        // The tiers go into every bounded child request: the fixed part alone must fit the bound.
+        let tail = cfg.tail();
+        if tail.len() > cfg.max_input_bytes {
+            return Err("tier configuration exceeds input byte limit".into());
+        }
+        Ok((cfg, tail))
+    }
+    /// The serialised part of every request that these settings fix: the classifier model, the tiers and the
+    /// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once
+    /// per instance (settings are immutable), so a request encodes only its messages.
+    pub fn tail(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
+        put(br#","model":"#);
+        string(&self.classifier_model, &mut put);
+        put(br#","tiers":["#);
+        for (at, tier) in self.tiers.iter().enumerate() {
+            if at > 0 {
+                put(b",");
+            }
+            put(br#"{"description":"#);
+            string(&tier.description, &mut put);
+            put(br#","examples":["#);
+            for (n, example) in tier.examples.iter().enumerate() {
+                if n > 0 {
+                    put(b",");
+                }
+                string(example, &mut put);
+            }
+            put(br#"],"label":"#);
+            string(&tier.label, &mut put);
+            put(b"}");
+        }
+        put(br#"],"version":1}"#);
+        out.shrink_to_fit();
+        out
     }
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
@@ -87,10 +125,6 @@ impl Config {
             {
                 return Err("invalid tier definition or candidate selector".into());
             }
-        }
-        // Tier definitions count towards the same bounded child request, including JSON escaping.
-        if sonic_rs::to_vec(self).map_err(|e| e.to_string())?.len() > self.max_input_bytes {
-            return Err("tier configuration exceeds input byte limit".into());
         }
         Ok(())
     }
