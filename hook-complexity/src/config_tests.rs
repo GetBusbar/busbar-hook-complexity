@@ -60,3 +60,20 @@ fn settings_this_plugin_does_not_know_are_refused_not_ignored() {
         &GOOD.replace(r#""description":"simple""#, r#""description":"""#)
     ));
 }
+
+/// A malformed bag is refused in the parser's words on one line: no ` at line L column C` and no fragment of
+/// the operator's bag.
+#[test]
+fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
+    for bag in [
+        r#"{"classifier_model":"classifier"x"#,
+        "{\n\"classifier_model\":\n\"classifier\"x\n}",
+    ] {
+        let Err(text) = Config::parse(bag.as_bytes()) else {
+            panic!("{bag:?} must be refused");
+        };
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(!text.contains(" at line "), "{text:?}");
+        assert!(!text.contains("classifier"), "{text:?}");
+    }
+}
