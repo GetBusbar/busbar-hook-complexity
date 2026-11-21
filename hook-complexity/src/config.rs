@@ -54,8 +54,8 @@ impl Config {
     /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
     /// nothing older to convert and an unknown key is refused, not ignored.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
-        let cfg: Self =
-            sonic_rs::from_slice(settings).map_err(|e| format!("complexity settings: {e}"))?;
+        let cfg: Self = sonic_rs::from_slice(settings)
+            .map_err(|e| format!("complexity settings: {}", words(&e)))?;
         cfg.validate()?;
         // The tiers go into every bounded child request: the fixed part alone must fit the bound.
         let tail = cfg.tail();
@@ -128,4 +128,21 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
+/// would echo the operator's bag, and a refusal is one line.
+fn words(e: &sonic_rs::Error) -> String {
+    let text = e.to_string();
+    if e.line() == 0 {
+        return text;
+    }
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    text.match_indices(&position)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let rest = &text[at + position.len()..];
+            rest.is_empty() || rest.starts_with("\n\n\t")
+        })
+        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
