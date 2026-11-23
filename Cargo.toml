@@ -176,3 +176,6 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
 # END RENDERED by `busbar-release plugin heal`
+# core's busbar-crypto names its backend by the github URL at its own rev; resolve it to the pinned core tree.
+[patch."https://github.com/GetBusbar/busbar"]
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "a9d848999c7ecb8f191811a6ad4dc6dbaddebeb6", version = "=1.6.0" }
