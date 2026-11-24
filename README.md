@@ -17,7 +17,9 @@ Accepted tiers prioritize only members already present in the authorized candida
 
 ## Configuration
 
-Attach this hook to the member group whose candidates it orders. Set `prompt: ro` and include `request_text_complete` in `signals`. The view must explicitly attest a complete text projection. The hook abstains if the signal is absent or false or if the request contains tools. The hook reads only the projected conversation. Its contiguous window ends at the latest user message and includes up to `previous_messages` immediately preceding messages. Each message in the window must have role `user` or `assistant` and nonempty text content. An unsupported message in the window or a serialized child request over the byte limit causes the hook to abstain.
+Attach this hook to the member group whose candidates it orders. Set `prompt: ro` and include `request_text_complete` in `signals`. The view must explicitly attest a complete text projection. The hook abstains if the signal is absent or false or if the request contains tools.
+
+The hook checks the whole `conversation1` document for malformed JSON and structural errors, such as duplicate message fields or a message missing its `role` or `content`. Its contiguous window ends at the latest user message and includes up to `previous_messages` immediately preceding messages. Each message in the window must have role `user` or `assistant` and nonempty text content. Messages outside the window may contain content parts, other role names or empty text. The hook abstains for malformed documents, unsupported messages in the window or serialized child requests over the byte limit.
 
 ```yaml
 hooks:
@@ -64,7 +66,8 @@ The plugin checks string lengths in UTF-8 bytes.
 - `classifier_model` must be 1–256 bytes.
 - Configure 2–32 tiers with distinct labels of 1–128 bytes each. Each description must be 1–4,096 bytes.
 - Each tier allows up to 16 examples of at most 4,096 bytes each and requires 1–128 candidate selectors of 1–256 bytes each.
-- `previous_messages` accepts 0–32 and defaults to 0. The hook's `max_input_bytes` accepts 256–65,536 and defaults to 16,384. It bounds the entire serialized child request, including JSON escaping, the model and the tier definitions.
+- `previous_messages` accepts 0–32 and defaults to 0.
+- The hook's `max_input_bytes` accepts 256–65,536 and defaults to 16,384. It bounds the entire serialized child request, including JSON escaping, the model and the tier definitions. The hook refuses the settings at open unless this limit fits the fixed request metadata and one user message with a single unescaped ASCII character.
 
 Settings are immutable for an opened hook instance. Core applies a configuration change by opening a new instance with the new settings and swapping it in (there is no `configure` call); a settings shape this plugin does not know (a newer key) is refused, not ignored. `open` is the plugin's own migration: the settings shape has not changed since 1.x and the plugin keeps no data, so there is nothing to convert. The host memoizes the single child result throughout the admitted parent request, including retries and failover. A child that incurred usage is billed even if its answer is rejected or times out.
 
@@ -80,7 +83,7 @@ The JSON body requires `version` equal to `1`, a configured tier `label`, and on
 {"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}
 ```
 
-`confidence` and `probabilities` are optional. Confidence must be finite and in `[0,1]`, with an inclusive default minimum of 0.7. Missing confidence causes the hook to abstain unless `missing_confidence` is set to `accept`. If supplied, the probability map must have one finite value in `[0,1]` for each configured tier and sum to 1 within `1e-6`. The chosen tier's probability must be at least as high as every other tier's. The hook uses only the `confidence` field for the confidence threshold.
+`confidence` and `probabilities` are optional. The hook treats JSON `null` as absent for either field. Confidence must be finite and in `[0,1]`, with an inclusive default minimum of 0.7. Missing confidence causes the hook to abstain unless `missing_confidence` is set to `accept`. If supplied, the probability map must have one finite value in `[0,1]` for each configured tier and sum to 1 within an inclusive tolerance of `1e-6`, with a small allowance for floating-point rounding. The chosen tier's probability must be at least as high as every other tier's. The hook uses only the `confidence` field for the confidence threshold.
 
 ## Packaging
 
