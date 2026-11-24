@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::config::{Config, MissingConfidence};
+use crate::fixture::{conversation, view};
+use crate::routing::request;
 
 const GOOD: &str = r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
 
@@ -51,6 +53,31 @@ fn the_input_bound_counts_what_a_request_carries_not_the_candidates() {
         &format!(r#""description":"{}""#, "d".repeat(300)),
     );
     assert!(refused(&long));
+}
+
+#[test]
+fn the_input_bound_reserves_room_for_the_smallest_request() {
+    const EXACT: usize = 257;
+    let (_, tail) = Config::parse(GOOD.as_bytes()).unwrap();
+    let padded = "d".repeat(EXACT - tail.len() - 40);
+    let settings = |limit| {
+        with(&format!(r#""max_input_bytes":{limit}"#)).replace(
+            r#""description":"simple""#,
+            &format!(r#""description":"simple{padded}""#),
+        )
+    };
+    let (cfg, tail) = Config::parse(settings(EXACT).as_bytes()).unwrap();
+    let document = conversation(&[("user", "x")]);
+    let bytes = view(0, true, Some(&document), &[]);
+    assert_eq!(
+        request(&bytes, &cfg, &tail).unwrap().as_bytes().len(),
+        EXACT
+    );
+
+    let Err(reason) = Config::parse(settings(EXACT - 1).as_bytes()) else {
+        panic!("settings that leave 39 bytes for messages must be refused");
+    };
+    assert_eq!(reason, "tier configuration exceeds input byte limit");
 }
 
 #[test]
