@@ -15,7 +15,16 @@ pub(crate) struct Tier {
     pub description: String,
     #[serde(default)]
     pub examples: Vec<String>,
-    pub candidates: Vec<String>,
+    candidates: Vec<String>,
+}
+
+impl Tier {
+    /// Selectors are sorted by `Config::parse` for allocation-free membership checks.
+    pub(crate) fn names_member(&self, member: &str) -> bool {
+        self.candidates
+            .binary_search_by(|candidate| candidate.as_str().cmp(member))
+            .is_ok()
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,12 +67,15 @@ impl Config {
     /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
     /// nothing older to convert and an unknown key is refused, not ignored.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
-        let cfg: Self = sonic_rs::from_slice(settings)
+        let mut cfg: Self = sonic_rs::from_slice(settings)
             .map_err(|e| format!("complexity settings: {}", words(&e)))?;
         cfg.validate()?;
         let tail = cfg
             .tail()
             .map_err(|_| "tier configuration exceeds input byte limit")?;
+        for tier in &mut cfg.tiers {
+            tier.candidates.sort_unstable();
+        }
         Ok((cfg, tail))
     }
     /// The serialised part of every request that these settings fix: the classifier model, the tiers and the

@@ -13,7 +13,7 @@ A text-classification routing hook using an admitted, bounded child request to a
 
 Unknown labels, unsupported schemas, unavailable classifiers, timeouts, unsupported projections and oversized input all cause the hook to abstain. The plugin logs the reason at `DEBUG` when that level is enabled.
 
-Accepted tiers prioritize only members already present in the authorized candidate set. Normal ranking operates within the preferred group, then ordinary fallback candidates remain available. No candidate is added or made exempt from admission policy. Empty intersections abstain. Restriction mode and cross-request classification caching are not provided.
+Accepted tiers prioritize only members already present in the authorized candidate set. Normal ranking operates within the preferred group, then ordinary fallback candidates remain available. No candidate is added or made exempt from admission policy. After validating the projected request and its byte limit, the hook checks the candidate records. A malformed record or a candidate set with no member named by any configured tier causes the hook to abstain before submitting a classifier request, avoiding that child's latency and any usage charges. If the classifier picks a tier with an empty intersection, the hook abstains after classification. Restriction mode and cross-request classification caching are not provided.
 
 ## Configuration
 
