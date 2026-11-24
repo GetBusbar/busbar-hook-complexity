@@ -115,8 +115,10 @@ impl<'a> View<'a> {
                         .pod_tail::<FactTextRec>()
                         .map_err(|_| "view_malformed")?;
                     if head.key == S_CONTENT_TYPE {
-                        view.content_type =
-                            Some(std::str::from_utf8(text).map_err(|_| "view_malformed")?);
+                        let value = std::str::from_utf8(text).map_err(|_| "view_malformed")?;
+                        if *view.content_type.get_or_insert(value) != value {
+                            return Err("view_malformed");
+                        }
                     }
                 }
                 tag::P_FIELD => {
@@ -132,11 +134,48 @@ impl<'a> View<'a> {
                         return Err("view_malformed");
                     }
                 }
-                tag::CONTENT => view.content = Some(rec.body),
+                tag::CONTENT => {
+                    if *view.content.get_or_insert(rec.body) != rec.body {
+                        return Err("view_malformed");
+                    }
+                }
                 _ => {}
             }
         }
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::{tag, Reply, View, Writer, S_CONTENT_TYPE};
+
+    #[test]
+    fn rejects_conflicting_content_types_and_documents() {
+        let mut types = Reply::new();
+        types.put_fact_text(S_CONTENT_TYPE, "text/plain").unwrap();
+        types.put_fact_text(S_CONTENT_TYPE, "text/example").unwrap();
+        assert_eq!(View::read(types.as_bytes()).err(), Some("view_malformed"));
+
+        let mut documents = Reply::new();
+        documents.put(tag::CONTENT, b"sample a").unwrap();
+        documents.put(tag::CONTENT, b"sample b").unwrap();
+        assert_eq!(
+            View::read(documents.as_bytes()).err(),
+            Some("view_malformed")
+        );
+    }
+
+    #[test]
+    fn accepts_matching_content_types_and_documents() {
+        let mut records = Reply::new();
+        for _ in 0..2 {
+            records.put_fact_text(S_CONTENT_TYPE, "text/plain").unwrap();
+            records.put(tag::CONTENT, b"sample").unwrap();
+            let view = View::read(records.as_bytes()).unwrap();
+            assert_eq!(view.content_type, Some("text/plain"));
+            assert_eq!(view.content, Some(&b"sample"[..]));
+        }
     }
 }
 
