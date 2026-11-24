@@ -143,6 +143,11 @@ fn decimal(value: &[u8]) -> Result<u64, &'static str> {
 const UNSUPPORTED: &str = "unsupported_message_projection";
 /// Why a request is not sent: it does not fit the configured bound.
 const TOO_LARGE: &str = "input_byte_limit";
+const MESSAGES_START: &[u8] = br#"{"messages":["#;
+const MESSAGES_END: &[u8] = b"]";
+/// The request prefix for a single user message with one byte of text.
+pub(crate) const MIN_MESSAGES_BYTES: usize =
+    MESSAGES_START.len() + br#"{"role":"user","text":"x"}"#.len() + MESSAGES_END.len();
 
 /// A member name of the content document ([`READS_CONTENT_TYPE`]): the three this hook reads, or any other.
 enum Key {
@@ -186,8 +191,8 @@ enum At {
 /// What one read of the document keeps. The document is read twice and no message is copied out of it: the
 /// first read finds the last `user` message, the second writes the window that ends there into the request.
 struct Scan<'o> {
-    /// The request (second read only) and the indices of the messages it takes.
-    out: Option<&'o mut Scratch>,
+    /// The request and its byte limit (second read only), and the indices of the messages it takes.
+    out: Option<(&'o mut Scratch, usize)>,
     window: RangeInclusive<usize>,
     /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
     index: usize,
@@ -202,22 +207,29 @@ impl<'o> Scan<'o> {
     fn at(&mut self, at: At) -> Reader<'_, 'o> {
         Reader { at, scan: self }
     }
-    fn refuse(&mut self, reason: &'static str) {
+    fn refuse<E: serde::de::Error>(&mut self, reason: &'static str) -> Result<(), E> {
         self.refused.get_or_insert(reason);
+        // The first pass validates the entire document. Only the writing pass can stop early.
+        if self.out.is_some() {
+            return Err(E::custom(reason));
+        }
+        Ok(())
     }
-    fn put(&mut self, bytes: &[u8]) {
-        if let (None, Some(out)) = (self.refused, self.out.as_deref_mut()) {
+    fn put<E: serde::de::Error>(&mut self, bytes: &[u8]) -> Result<(), E> {
+        if let Some((out, _)) = self.out.as_mut() {
             if out.put(bytes).is_err() {
-                self.refused = Some(TOO_LARGE);
+                return self.refuse(TOO_LARGE);
             }
         }
+        Ok(())
     }
     /// Something other than text where this hook reads text. Message content in parts is a shape the document
     /// may hold; it is refused only in a message the request takes.
-    fn other(&mut self, at: At) {
+    fn other<E: serde::de::Error>(&mut self, at: At) -> Result<(), E> {
         if !matches!(at, At::Content) || self.out.is_some() {
-            self.refuse(UNSUPPORTED);
+            return self.refuse(UNSUPPORTED);
         }
+        Ok(())
     }
 }
 
@@ -249,7 +261,7 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
                         continue;
                     }
                     if std::mem::replace(&mut found, true) {
-                        scan.refuse(UNSUPPORTED);
+                        scan.refuse::<A::Error>(UNSUPPORTED)?;
                     }
                     map.next_value_seed(scan.at(At::Messages))?;
                 }
@@ -257,9 +269,9 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
             At::Message => {
                 scan.seen = 0;
                 if scan.index > *scan.window.start() {
-                    scan.put(b",");
+                    scan.put::<A::Error>(b",")?;
                 }
-                scan.put(b"{");
+                scan.put::<A::Error>(b"{")?;
                 while let Some(key) = map.next_key::<Key>()? {
                     let (at, bit) = match key {
                         Key::Role => (At::Role, 1),
@@ -270,28 +282,28 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
                         }
                     };
                     if scan.seen & bit != 0 {
-                        scan.refuse(UNSUPPORTED);
+                        scan.refuse::<A::Error>(UNSUPPORTED)?;
                     }
                     if scan.seen != 0 {
-                        scan.put(b",");
+                        scan.put::<A::Error>(b",")?;
                     }
                     scan.seen |= bit;
-                    scan.put(if bit == 1 {
+                    scan.put::<A::Error>(if bit == 1 {
                         br#""role":"#
                     } else {
                         br#""text":"#
-                    });
+                    })?;
                     map.next_value_seed(scan.at(at))?;
                 }
                 if scan.seen != 3 {
-                    scan.refuse(UNSUPPORTED);
+                    scan.refuse::<A::Error>(UNSUPPORTED)?;
                 }
-                scan.put(b"}");
+                scan.put::<A::Error>(b"}")?;
                 scan.index += 1;
             }
             _ => {
+                scan.other::<A::Error>(at)?;
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                scan.other(at);
             }
         }
         Ok(())
@@ -299,8 +311,8 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let Reader { at, scan } = self;
         if !matches!(at, At::Messages) {
+            scan.other::<A::Error>(at)?;
             while seq.next_element::<IgnoredAny>()?.is_some() {}
-            scan.other(at);
             return Ok(());
         }
         loop {
@@ -326,17 +338,18 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
                 matches!(v, "user" | "assistant")
             }
             At::Content => !v.is_empty(),
-            _ => {
-                scan.refuse(UNSUPPORTED);
-                return Ok(());
-            }
+            _ => return scan.refuse(UNSUPPORTED),
         };
         // Only the second read writes, and only a message the request takes reaches it here.
-        if scan.out.is_some() {
+        if let Some((out, limit)) = scan.out.as_ref() {
             if !asked {
-                scan.refuse(UNSUPPORTED);
+                return scan.refuse(UNSUPPORTED);
             }
-            string(v, &mut |bytes| scan.put(bytes));
+            // Escaping can only increase the size of the text, which also needs two quotes.
+            if v.len().saturating_add(2) > *limit - out.as_bytes().len() {
+                return scan.refuse(TOO_LARGE);
+            }
+            string(v, &mut |bytes| scan.put::<E>(bytes))?;
         }
         Ok(())
     }
@@ -345,7 +358,7 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
 /// One read of `document`: the index of its last `user` message, or the reason it cannot be asked about.
 fn read(
     document: &str,
-    out: Option<&mut Scratch>,
+    out: Option<(&mut Scratch, usize)>,
     window: RangeInclusive<usize>,
 ) -> Result<Option<usize>, &'static str> {
     let mut scan = Scan {
@@ -357,22 +370,24 @@ fn read(
         refused: None,
     };
     let mut de = sonic_rs::Deserializer::from_str(document);
-    scan.at(At::Document)
+    let parsed = scan
+        .at(At::Document)
         .deserialize(&mut de)
-        .and_then(|()| de.end())
-        .map_err(|_| UNSUPPORTED)?;
-    match scan.refused {
-        Some(reason) => Err(reason),
-        None => Ok(scan.last_user),
+        .and_then(|()| de.end());
+    if let Some(reason) = scan.refused {
+        if scan.out.is_some() || parsed.is_ok() {
+            return Err(reason);
+        }
     }
+    parsed.map(|()| scan.last_user).map_err(|_| UNSUPPORTED)
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// One JSON string through `put`, escaped as JSON requires and no more: `"`, `\`, and the control bytes below
 /// 0x20.
-pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
-    put(b"\"");
+pub(crate) fn string<E>(s: &str, put: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    put(b"\"")?;
     let bytes = s.as_bytes();
     let mut start = 0;
     for (at, &b) in bytes.iter().enumerate() {
@@ -398,12 +413,12 @@ pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
             }
             _ => continue,
         };
-        put(&bytes[start..at]);
-        put(escape);
+        put(&bytes[start..at])?;
+        put(escape)?;
         start = at + 1;
     }
-    put(&bytes[start..]);
-    put(b"\"");
+    put(&bytes[start..])?;
+    put(b"\"")
 }
 
 /// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
@@ -428,10 +443,14 @@ pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch,
     let mut out = Reply::with_capacity(room)
         .into_scratch(cfg.max_input_bytes)
         .map_err(|_| TOO_LARGE)?;
-    out.put(br#"{"messages":["#).map_err(|_| TOO_LARGE)?;
+    out.put(MESSAGES_START).map_err(|_| TOO_LARGE)?;
     let first = last.saturating_sub(cfg.previous_messages);
-    read(document, Some(&mut out), first..=last)?;
-    out.put(b"]").map_err(|_| TOO_LARGE)?;
+    read(
+        document,
+        Some((&mut out, cfg.max_input_bytes)),
+        first..=last,
+    )?;
+    out.put(MESSAGES_END).map_err(|_| TOO_LARGE)?;
     out.put(tail).map_err(|_| TOO_LARGE)?;
     Ok(out)
 }
