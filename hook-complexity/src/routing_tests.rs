@@ -4,9 +4,10 @@
 use crate::config::{Config, MissingConfidence};
 use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
 use crate::routing::{
-    abstain, classify, prefer, request, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
+    abstain, classify, prefer, request, Answer, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT,
+    READS_CONTENT_TYPE,
 };
-use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN};
+use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
@@ -67,14 +68,47 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
     assert_eq!(classify(unknown, &cfg).err(), Some("unknown_tier"));
     // A label the classifier wrote with an escape names the same tier.
     let escaped =
-        br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
+        br#"{"version":1,"label":"\u0065asy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
     assert_eq!(classify(escaped, &cfg).map(|tier| &*tier.label), Ok("easy"));
 }
 
 #[test]
+fn classification_requires_a_supported_version_and_matching_source_schema() {
+    let cfg = cfg();
+    for (version, source, schema) in [
+        (2, "jev", "jev-choice-v1"),
+        (1, "jev", "nanojev-choice-v1"),
+        (1, "nanojev", "jev-choice-v1"),
+    ] {
+        let result = format!(
+            r#"{{"version":{version},"label":"easy","confidence":1,"source":"{source}","schema":"{schema}"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unsupported_result_schema"),
+            "{result}"
+        );
+    }
+    let nanojev = br#"{"version":1,"label":"easy","confidence":1,"source":"nanojev","schema":"nanojev-choice-v1"}"#;
+    assert_eq!(classify(nanojev, &cfg).map(|tier| &*tier.label), Ok("easy"));
+}
+
+#[test]
 fn classification_window_is_latest_user_and_bounded_history() {
+    let cfg = cfg();
     let want = r#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
-    assert_eq!(payload(&standard(), &cfg()).unwrap(), want.as_bytes());
+    assert_eq!(payload(&standard(), &cfg).unwrap(), want.as_bytes());
+
+    let older = "a".repeat(4 * cfg.max_input_bytes);
+    let document = conversation(&[
+        ("user", &older),
+        ("assistant", "context"),
+        ("user", "latest"),
+    ]);
+    assert_eq!(
+        payload(&view(0, true, Some(&document), &[]), &cfg).unwrap(),
+        want.as_bytes()
+    );
 }
 
 #[test]
@@ -272,8 +306,9 @@ fn classification_preference_never_invents_a_candidate() {
 
 #[test]
 fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
-    let cfg = cfg();
-    let both = view(0, true, None, &[(9, "small"), (2, "not-authorized")]);
+    let mut cfg = cfg();
+    cfg.tiers[0].candidates = vec!["small".into(), "medium".into()];
+    let both = view(0, true, None, &[(9, "medium"), (2, "small")]);
     let out = prefer(Reply::new(), &both, &cfg.tiers[0]).unwrap();
     assert_eq!(order_of(&out), Some(vec![9, 2]));
     let order = Records::new(out.records.as_bytes())
@@ -286,9 +321,31 @@ fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() 
     let out = abstain(Reply::new(), "low_confidence").unwrap();
     assert_eq!(out.abstained, Some("low_confidence"));
     let mut recs = Records::new(out.records.as_bytes());
-    let v: Verdict = recs.next().unwrap().unwrap().pod().unwrap();
+    let verdict = recs.next().unwrap().unwrap();
+    assert_eq!(verdict.tag, tag::VERDICT);
+    let v: Verdict = verdict.pod().unwrap();
     assert_eq!((v.verb, v.reject_status), (VERB_ABSTAIN, 0));
     assert!(recs.next().is_none());
+}
+
+#[test]
+fn order_fixture_rejects_a_partial_index() {
+    let mut records = Reply::new();
+    records
+        .put_pod(
+            tag::VERDICT,
+            &Verdict {
+                verb: VERB_PRIORITIZE,
+                reject_status: 0,
+            },
+        )
+        .unwrap();
+    records.put(tag::ORDER, &[9, 0, 0, 0, 0]).unwrap();
+    let answer = Answer {
+        records,
+        abstained: None,
+    };
+    assert_eq!(order_of(&answer), None);
 }
 
 #[test]
