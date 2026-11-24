@@ -5,6 +5,8 @@ use crate::routing::string;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
+const MAX_TIER_TEXT_BYTES: usize = 4096;
+
 #[derive(Deserialize)]
 #[serde(rename = "Tier", deny_unknown_fields)]
 struct TierSettings {
@@ -80,11 +82,8 @@ impl Config {
         let cfg: Settings = sonic_rs::from_slice(settings)
             .map_err(|e| format!("complexity settings: {}", words(&e)))?;
         cfg.validate()?;
-        let tail = cfg.tail();
-        if tail.len() > cfg.max_input_bytes {
-            return Err("tier configuration exceeds input byte limit".into());
-        }
-        let tiers = cfg
+        let tail = cfg.tail()?;
+        let mut tiers: Vec<Tier> = cfg
             .tiers
             .into_iter()
             .map(|mut tier| {
@@ -96,6 +95,8 @@ impl Config {
                 }
             })
             .collect();
+        // The serialized tail keeps configuration order. Lookups use label order.
+        tiers.sort_unstable_by(|a, b| a.label.cmp(&b.label));
         Ok(Self {
             tiers,
             min_confidence: cfg.min_confidence,
@@ -111,32 +112,38 @@ impl Settings {
     /// The serialised part of every request that these settings fix: the classifier model, the tiers and the
     /// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once
     /// per instance (settings are immutable), so a request encodes only its messages.
-    fn tail(&self) -> Vec<u8> {
+    fn tail(&self) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
-        let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
-        put(br#","model":"#);
-        string(&self.classifier_model, &mut put);
-        put(br#","tiers":["#);
+        let mut put = |bytes: &[u8]| {
+            if bytes.len() > self.max_input_bytes - out.len() {
+                return Err("tier configuration exceeds input byte limit");
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        };
+        put(br#","model":"#)?;
+        string(&self.classifier_model, &mut put)?;
+        put(br#","tiers":["#)?;
         for (at, tier) in self.tiers.iter().enumerate() {
             if at > 0 {
-                put(b",");
+                put(b",")?;
             }
-            put(br#"{"description":"#);
-            string(&tier.description, &mut put);
-            put(br#","examples":["#);
+            put(br#"{"description":"#)?;
+            string(&tier.description, &mut put)?;
+            put(br#","examples":["#)?;
             for (n, example) in tier.examples.iter().enumerate() {
                 if n > 0 {
-                    put(b",");
+                    put(b",")?;
                 }
-                string(example, &mut put);
+                string(example, &mut put)?;
             }
-            put(br#"],"label":"#);
-            string(&tier.label, &mut put);
-            put(b"}");
+            put(br#"],"label":"#)?;
+            string(&tier.label, &mut put)?;
+            put(b"}")?;
         }
-        put(br#"],"version":1}"#);
+        put(br#"],"version":1}"#)?;
         out.shrink_to_fit();
-        out
+        Ok(out)
     }
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
@@ -160,9 +167,9 @@ impl Settings {
                 || t.label.len() > 128
                 || !labels.insert(&t.label)
                 || t.description.is_empty()
-                || t.description.len() > 4096
+                || t.description.len() > MAX_TIER_TEXT_BYTES
                 || t.examples.len() > 16
-                || t.examples.iter().any(|e| e.len() > 4096)
+                || t.examples.iter().any(|e| e.len() > MAX_TIER_TEXT_BYTES)
                 || t.candidates.is_empty()
                 || t.candidates.len() > 128
                 || t.candidates.iter().any(|c| c.is_empty() || c.len() > 256)

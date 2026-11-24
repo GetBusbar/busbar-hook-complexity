@@ -68,8 +68,18 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
     assert_eq!(classify(unknown, &cfg).err(), Some("unknown_tier"));
     // A label the classifier wrote with an escape names the same tier.
     let escaped =
-        br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
+        br#"{"version":1,"label":"e\u0061sy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
     assert_eq!(classify(escaped, &cfg).map(|tier| &*tier.label), Ok("easy"));
+}
+
+#[test]
+fn unordered_config_keeps_wire_order_and_accepts_probabilities_in_any_order() {
+    let settings = SETTINGS.replace("easy", "soft");
+    let cfg = Config::parse(settings.as_bytes()).unwrap();
+    let tail = std::str::from_utf8(&cfg.tail).unwrap();
+    assert!(tail.find(r#""label":"soft""#).unwrap() < tail.find(r#""label":"hard""#).unwrap());
+    let result = br#"{"version":1,"label":"soft","confidence":1,"probabilities":{"soft":0.9,"hard":0.1},"source":"jev","schema":"jev-choice-v1"}"#;
+    assert_eq!(classify(result, &cfg).map(|tier| &*tier.label), Ok("soft"));
 }
 
 #[test]
