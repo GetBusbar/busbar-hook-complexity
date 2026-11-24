@@ -13,7 +13,7 @@ use busbar_plugin_abi::records::{
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -28,12 +28,6 @@ pub(crate) struct Answer {
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]
 struct ProbabilityLabel<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl Borrow<str> for ProbabilityLabel<'_> {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +53,9 @@ pub(crate) const READS_CONTENT_TYPE: &str = "conversation1";
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
 pub(crate) const FIELD_TEXT_COMPLETE: &str = "request_text_complete";
 
+const VIEW_MALFORMED: &str = "view_malformed";
+const INVALID_PROBABILITIES: &str = "invalid_probability_schema";
+
 /// The parts of the view this hook reads: two projection fields, the content type and the content document.
 struct View<'a> {
     tool_count: u64,
@@ -76,19 +73,17 @@ impl<'a> View<'a> {
             content: None,
         };
         for rec in Records::new(bytes) {
-            let rec = rec.map_err(|_| "view_malformed")?;
+            let rec = rec.map_err(|_| VIEW_MALFORMED)?;
             match rec.tag {
                 generic::FACT_TEXT => {
-                    let (head, text) = rec
-                        .pod_tail::<FactTextRec>()
-                        .map_err(|_| "view_malformed")?;
+                    let (head, text) = rec.pod_tail::<FactTextRec>().map_err(|_| VIEW_MALFORMED)?;
                     if head.key == S_CONTENT_TYPE {
                         view.content_type =
-                            Some(std::str::from_utf8(text).map_err(|_| "view_malformed")?);
+                            Some(std::str::from_utf8(text).map_err(|_| VIEW_MALFORMED)?);
                     }
                 }
                 tag::P_FIELD => {
-                    let (key, value) = rec.pair().map_err(|_| "view_malformed")?;
+                    let (key, value) = rec.pair().map_err(|_| VIEW_MALFORMED)?;
                     match key {
                         FIELD_TOOL_COUNT => view.tool_count = decimal(value)?,
                         FIELD_TEXT_COMPLETE => view.text_complete = decimal(value)? == 1,
@@ -108,7 +103,7 @@ fn decimal(value: &[u8]) -> Result<u64, &'static str> {
     std::str::from_utf8(value)
         .ok()
         .and_then(|text| text.parse().ok())
-        .ok_or("view_malformed")
+        .ok_or(VIEW_MALFORMED)
 }
 
 /// Why a conversation cannot be asked about: a shape this hook does not read.
@@ -161,9 +156,8 @@ struct Scan<'o> {
     /// The request (second read only) and the indices of the messages it takes.
     out: Option<&'o mut Scratch>,
     window: RangeInclusive<usize>,
-    /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
+    /// The message being read.
     index: usize,
-    seen: u8,
     last_user: Option<usize>,
     /// The first reason the request cannot be made.
     refused: Option<&'static str>,
@@ -227,35 +221,37 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
                 }
             }
             At::Message => {
-                scan.seen = 0;
+                const ROLE: u8 = 1;
+                const CONTENT: u8 = 2;
+                let mut seen = 0;
                 if scan.index > *scan.window.start() {
                     scan.put(b",");
                 }
                 scan.put(b"{");
                 while let Some(key) = map.next_key::<Key>()? {
                     let (at, bit) = match key {
-                        Key::Role => (At::Role, 1),
-                        Key::Content => (At::Content, 2),
+                        Key::Role => (At::Role, ROLE),
+                        Key::Content => (At::Content, CONTENT),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                             continue;
                         }
                     };
-                    if scan.seen & bit != 0 {
+                    if seen & bit != 0 {
                         scan.refuse(UNSUPPORTED);
                     }
-                    if scan.seen != 0 {
+                    if seen != 0 {
                         scan.put(b",");
                     }
-                    scan.seen |= bit;
-                    scan.put(if bit == 1 {
+                    seen |= bit;
+                    scan.put(if bit == ROLE {
                         br#""role":"#
                     } else {
                         br#""text":"#
                     });
                     map.next_value_seed(scan.at(at))?;
                 }
-                if scan.seen != 3 {
+                if seen != (ROLE | CONTENT) {
                     scan.refuse(UNSUPPORTED);
                 }
                 scan.put(b"}");
@@ -304,11 +300,12 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
             }
         };
         // Only the second read writes, and only a message the request takes reaches it here.
-        if scan.out.is_some() {
+        if let Some(out) = scan.out.as_deref_mut() {
             if !asked {
                 scan.refuse(UNSUPPORTED);
+            } else if scan.refused.is_none() && string(v, &mut |bytes| out.put(bytes)).is_err() {
+                scan.refuse(TOO_LARGE);
             }
-            string(v, &mut |bytes| scan.put(bytes));
         }
         Ok(())
     }
@@ -324,7 +321,6 @@ fn read(
         out,
         window,
         index: 0,
-        seen: 0,
         last_user: None,
         refused: None,
     };
@@ -343,8 +339,8 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// One JSON string through `put`, escaped as JSON requires and no more: `"`, `\`, and the control bytes below
 /// 0x20.
-pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
-    put(b"\"");
+pub(crate) fn string<E>(s: &str, put: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    put(b"\"")?;
     let bytes = s.as_bytes();
     let mut start = 0;
     for (at, &b) in bytes.iter().enumerate() {
@@ -370,12 +366,12 @@ pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
             }
             _ => continue,
         };
-        put(&bytes[start..at]);
-        put(escape);
+        put(&bytes[start..at])?;
+        put(escape)?;
         start = at + 1;
     }
-    put(&bytes[start..]);
-    put(b"\"");
+    put(&bytes[start..])?;
+    put(b"\"")
 }
 
 /// The child request for `view`: its selected messages, then the settings' fixed tail, in one block that never
@@ -419,26 +415,32 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
     {
         return Err("unsupported_result_schema");
     }
-    let tier = cfg
+    let index = cfg
         .tiers
-        .iter()
-        .find(|t| t.label == value.label)
-        .ok_or("unknown_tier")?;
+        .binary_search_by(|t| t.label.as_str().cmp(&value.label))
+        .map_err(|_| "unknown_tier")?;
+    let tier = &cfg.tiers[index];
     if let Some(probabilities) = value.probabilities {
-        if probabilities.len() != cfg.tiers.len()
-            || cfg
-                .tiers
-                .iter()
-                .any(|t| !probabilities.contains_key(t.label.as_str()))
-            || probabilities
-                .values()
-                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-            || (probabilities.values().sum::<f64>() - 1.0).abs() > 1e-6
-        {
-            return Err("invalid_probability_schema");
+        if probabilities.len() != cfg.tiers.len() {
+            return Err(INVALID_PROBABILITIES);
         }
-        let chosen = probabilities[&*value.label];
-        if probabilities.values().any(|p| *p > chosen) {
+        let mut sum = 0.0;
+        let mut highest = 0.0_f64;
+        let mut chosen = 0.0;
+        for (at, ((label, &p), configured)) in probabilities.iter().zip(&cfg.tiers).enumerate() {
+            if label.0.as_ref() != configured.label.as_str() || !(0.0..=1.0).contains(&p) {
+                return Err(INVALID_PROBABILITIES);
+            }
+            sum += p;
+            highest = highest.max(p);
+            if at == index {
+                chosen = p;
+            }
+        }
+        if (sum - 1.0).abs() > 1e-6 {
+            return Err(INVALID_PROBABILITIES);
+        }
+        if highest > chosen {
             return Err("choice_contradicts_probabilities");
         }
     }
@@ -483,7 +485,7 @@ pub(crate) fn prefer(mut w: Reply, view: &[u8], tier: &Tier) -> Result<Answer, F
     let mut any = false;
     for index in authorised(view, tier) {
         if index.is_err() {
-            return abstain(w, "view_malformed");
+            return abstain(w, VIEW_MALFORMED);
         }
         any = true;
     }
