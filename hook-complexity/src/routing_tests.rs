@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
+use crate::config::{Config, MissingConfidence, MAX_TIERS};
 use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
 use crate::routing::{
     abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
@@ -133,19 +133,17 @@ fn classification_rejects_unknown_result_fields() {
 
 #[test]
 fn classification_bounds_probability_entries_and_checks_surplus_values() {
-    let mut cfg = cfg();
-    cfg.missing_confidence = MissingConfidence::Accept;
+    let mut settings = SETTINGS.strip_suffix("]}").unwrap().to_owned();
     let mut entries = String::from(r#""easy":1,"hard":0"#);
-    for index in cfg.tiers.len()..MAX_TIERS {
+    for index in 2..MAX_TIERS {
         let label = format!("tier-{index}");
         entries.push_str(&format!(r#","{label}":0"#));
-        cfg.tiers.push(Tier {
-            label,
-            description: "Another tier".into(),
-            examples: Vec::new(),
-            candidates: vec!["small".into()],
-        });
+        settings.push_str(&format!(
+            r#",{{"label":"{label}","description":"Another tier","candidates":["small"]}}"#
+        ));
     }
+    settings.push_str(r#"],"missing_confidence":"accept"}"#);
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
 
     for (surplus, expected) in [
         ("", Ok("easy")),
@@ -535,9 +533,12 @@ fn classification_preference_checks_nested_records_even_in_unselected_candidates
 
 #[test]
 fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
-    let mut cfg = cfg();
-    cfg.tiers[0].candidates = vec!["small".into(), "medium".into()];
-    let both = view(0, true, None, &[(9, "medium"), (2, "small")]);
+    let settings = SETTINGS.replace(
+        r#""candidates":["small","not-authorized"]"#,
+        r#""candidates":["small","medium","small"]"#,
+    );
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
+    let both = view(0, true, None, &[(9, "small"), (2, "medium")]);
     let out = prefer(Reply::new(), &both, &cfg.tiers[0]).unwrap();
     assert_eq!(order_of(&out), Some(vec![9, 2]));
     let order = Records::new(out.records.as_bytes())

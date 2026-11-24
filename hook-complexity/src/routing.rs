@@ -588,10 +588,9 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
     }
 }
 
-/// The `index` of each candidate of `view` whose member `tier` names, in view order; `Err` where the view is
-/// malformed.
-fn authorised<'v>(view: &'v [u8], tier: &'v Tier) -> impl Iterator<Item = Result<u32, ()>> + 'v {
-    Records::new(view).filter_map(move |rec| {
+/// Each candidate's index and borrowed member name, in view order, or an error for malformed records.
+fn candidates(view: &[u8]) -> impl Iterator<Item = Result<(u32, &str), ()>> + '_ {
+    Records::new(view).filter_map(|rec| {
         let Ok(rec) = rec else {
             return Some(Err(()));
         };
@@ -604,10 +603,7 @@ fn authorised<'v>(view: &'v [u8], tier: &'v Tier) -> impl Iterator<Item = Result
         let Ok(member) = candidate_member(nested) else {
             return Some(Err(()));
         };
-        tier.candidates
-            .iter()
-            .any(|c| c == member)
-            .then_some(Ok(candidate.index))
+        Some(Ok((candidate.index, member)))
     })
 }
 
@@ -626,20 +622,34 @@ fn candidate_member(nested: &[u8]) -> Result<&str, ()> {
     member.ok_or(())
 }
 
+/// Ensure there is at least one candidate the hook could prioritize before asking the classifier.
+pub(crate) fn check_candidates(view: &[u8], cfg: &Config) -> Result<(), &'static str> {
+    check_members(view, |member| {
+        cfg.tiers.iter().any(|tier| tier.names_member(member))
+    })
+}
+
+/// Look for a match, and validate every candidate even after finding one.
+fn check_members(view: &[u8], names_member: impl Fn(&str) -> bool) -> Result<(), &'static str> {
+    let mut any = false;
+    for candidate in candidates(view) {
+        let (_, member) = candidate.map_err(|()| "view_malformed")?;
+        any = any || names_member(member);
+    }
+    if any {
+        Ok(())
+    } else {
+        Err("no_authorized_candidates")
+    }
+}
+
 /// The answer for the chosen `tier`, written into `w`: VERDICT (PRIORITIZE), then ORDER, the u32 LE indices of
 /// the view's candidates the tier authorises, in view order. It never invents a candidate: a malformed view or
 /// a tier that authorises none is an abstain. The view is read twice (checked, then written) and none of it is
 /// kept.
 pub(crate) fn prefer(mut w: Reply, view: &[u8], tier: &Tier) -> Result<Answer, Full> {
-    let mut any = false;
-    for index in authorised(view, tier) {
-        if index.is_err() {
-            return abstain(w, "view_malformed");
-        }
-        any = true;
-    }
-    if !any {
-        return abstain(w, "no_authorized_candidates");
+    if let Err(reason) = check_members(view, |member| tier.names_member(member)) {
+        return abstain(w, reason);
     }
     w.put_pod(
         tag::VERDICT,
@@ -649,8 +659,9 @@ pub(crate) fn prefer(mut w: Reply, view: &[u8], tier: &Tier) -> Result<Answer, F
         },
     )?;
     w.put_u32s(tag::ORDER, |words| {
-        authorised(view, tier)
+        candidates(view)
             .filter_map(Result::ok)
+            .filter_map(|(index, member)| tier.names_member(member).then_some(index))
             .try_for_each(|index| words.push(index))
     })?;
     Ok(Answer {
