@@ -374,7 +374,7 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
         // Only the second read writes, and only a message the request takes reaches it here.
         if let Some((out, limit)) = scan.out.as_ref() {
             if !asked {
-                return scan.refuse::<A::Error>(UNSUPPORTED)?;
+                return scan.refuse::<E>(UNSUPPORTED);
             }
             // Escaping can only increase the size of the text, which also needs two quotes.
             if v.len().saturating_add(2) > *limit - out.as_bytes().len() {
