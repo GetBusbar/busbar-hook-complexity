@@ -4,6 +4,9 @@
 use crate::routing::string;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+
+pub(crate) const MAX_TIERS: usize = 32;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tier {
@@ -107,7 +110,7 @@ impl Config {
         if self.previous_messages > 32 || !(256..=65_536).contains(&self.max_input_bytes) {
             return Err("history or input byte limit out of bounds".into());
         }
-        if !(2..=32).contains(&self.tiers.len()) {
+        if !(2..=MAX_TIERS).contains(&self.tiers.len()) {
             return Err("configure 2..32 tiers".into());
         }
         let mut labels = BTreeSet::new();
