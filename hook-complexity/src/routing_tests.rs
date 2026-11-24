@@ -15,7 +15,8 @@ fn cfg() -> Config {
 }
 
 fn payload(view: &[u8], cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    request(view, cfg, &cfg.tail()).map(|request| request.as_bytes().to_vec())
+    let tail = cfg.tail().expect("test settings fit the byte limit");
+    request(view, cfg, &tail).map(|request| request.as_bytes().to_vec())
 }
 
 fn answer(confidence: &str) -> Vec<u8> {
