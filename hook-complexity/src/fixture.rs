@@ -24,18 +24,11 @@ pub(crate) fn order_of(answer: &Answer) -> Option<Vec<u32>> {
         return None;
     }
     let order = recs.next()?.ok()?;
-    if order.tag != tag::ORDER || recs.next().is_some() {
+    let (words, trailing_bytes) = order.body.as_chunks::<4>();
+    if order.tag != tag::ORDER || !trailing_bytes.is_empty() || recs.next().is_some() {
         return None;
     }
-    Some(
-        order
-            .body
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
-            .collect(),
-    )
+    Some(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
 }
 
 /// A view with `tools` declared tools and the text-complete field when `complete` (projection fields), the
