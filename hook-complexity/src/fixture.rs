@@ -88,6 +88,8 @@ pub(crate) fn conversation(messages: &[(&str, &str)]) -> String {
 /// The two-tier settings every test starts from.
 pub(crate) const SETTINGS: &str = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
 
+pub(crate) const STANDARD_REQUEST: &[u8] = br#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
+
 /// A complete, tool-free view whose four messages end `user: latest`, `assistant: after`, with two candidates.
 pub(crate) fn standard() -> Vec<u8> {
     view(

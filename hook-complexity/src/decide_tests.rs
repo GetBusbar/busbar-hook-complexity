@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::door::ViewBytes;
-use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
+use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
 use crate::routing::Answer;
 use crate::{decide, Child};
 use busbar_plugin_abi::hook::{tag, CandidateRec};
@@ -99,8 +99,7 @@ fn the_child_is_asked_once_and_the_tier_orders_its_candidates() {
     assert_eq!(polls, 2, "parked once, resumed once");
     let asked = child.asked.lock().unwrap();
     assert_eq!(asked.len(), 1, "one child submission despite the park");
-    assert!(asked[0].starts_with(br#"{"messages":[{"role":"assistant","text":"context"}"#));
-    assert!(asked[0].ends_with(br#""model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#));
+    assert_eq!(asked[0].as_slice(), STANDARD_REQUEST);
 }
 
 #[test]
