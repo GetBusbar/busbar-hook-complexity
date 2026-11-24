@@ -19,7 +19,7 @@ Accepted tiers prioritize only members already present in the authorized candida
 
 Attach this hook to the member group whose candidates it orders. Set `prompt: ro` and include `request_text_complete` in `signals`. The view must explicitly attest a complete text projection. The hook abstains if the signal is absent or false or if the request contains tools.
 
-The hook checks the whole `conversation1` document for malformed JSON and structural errors, such as duplicate message fields or a message missing its `role` or `content`. Its contiguous window ends at the latest user message and includes up to `previous_messages` immediately preceding messages. Each message in the window must have role `user` or `assistant` and nonempty text content. Messages outside the window may contain content parts, other role names or empty text. The hook abstains for malformed documents, unsupported messages in the window or serialized child requests over the byte limit.
+The hook checks the whole `conversation1` document for malformed JSON and structural errors, such as a repeated `role` or `content` field or a message missing its `role` or `content`. Its contiguous window ends at the latest user message and includes up to `previous_messages` immediately preceding messages. Each message in the window must have role `user` or `assistant` and nonempty text content. Messages outside the window may contain content parts, other role names or empty text. The hook abstains for malformed documents, unsupported messages in the window or serialized child requests over the byte limit.
 
 ```yaml
 hooks:
