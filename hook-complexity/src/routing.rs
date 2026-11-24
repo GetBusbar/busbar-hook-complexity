@@ -521,8 +521,15 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
             || probabilities
                 .values()
                 .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-            || (probabilities.values().sum::<f64>() - 1.0).abs() > 1e-6
         {
+            return Err("invalid_probability_schema");
+        }
+        const SUM_TOLERANCE: f64 = 1e-6;
+        let terms = u32::try_from(probabilities.len()).map_err(|_| "invalid_probability_schema")?;
+        // Match the classifier's allowance for rounding while parsing and adding each term.
+        let rounding = f64::from(terms) * f64::EPSILON;
+        let sum = probabilities.values().sum::<f64>();
+        if !(1.0 - SUM_TOLERANCE - rounding..=1.0 + SUM_TOLERANCE + rounding).contains(&sum) {
             return Err("invalid_probability_schema");
         }
         if probabilities

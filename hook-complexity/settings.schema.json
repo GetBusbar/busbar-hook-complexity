@@ -33,6 +33,7 @@
     },
     "max_input_bytes": {
       "type": "integer",
+      "description": "Byte limit for the entire serialized child request, including JSON escaping. The hook refuses the settings at open unless the fixed request metadata and one user message with a single unescaped ASCII character fit.",
       "minimum": 256,
       "maximum": 65536,
       "default": 16384

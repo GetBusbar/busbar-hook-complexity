@@ -101,6 +101,37 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
 }
 
 #[test]
+fn classification_accepts_inclusive_probability_sum_boundaries() {
+    let mut cfg = cfg();
+    cfg.missing_confidence = MissingConfidence::Accept;
+    for (probabilities, expected) in [
+        (r#"{"easy":0.6,"hard":0.399999}"#, Ok("easy")),
+        (r#"{"easy":0.55,"hard":0.450001}"#, Ok("easy")),
+        (
+            r#"{"easy":0.6,"hard":0.399998999}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.55,"hard":0.450001001}"#,
+            Err("invalid_probability_schema"),
+        ),
+    ] {
+        let answer = choice_with_probabilities(probabilities);
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected,
+            "{probabilities}"
+        );
+    }
+}
+
+#[test]
+fn classification_rejects_unknown_result_fields() {
+    let result = br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1","extra":true}"#;
+    assert_eq!(classify(result, &cfg()).err(), Some("malformed_result"));
+}
+
+#[test]
 fn classification_bounds_probability_entries_and_checks_surplus_values() {
     let mut cfg = cfg();
     cfg.missing_confidence = MissingConfidence::Accept;
