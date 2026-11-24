@@ -4,10 +4,12 @@
 use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
 use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
 use crate::routing::{
-    abstain, classify, prefer, request, Answer, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT,
-    READS_CONTENT_TYPE,
+    abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
+    FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
 };
-use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE};
+use busbar_plugin_abi::hook::{
+    tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
+};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
@@ -205,6 +207,104 @@ fn classification_skips_ungranted_incomplete_tool_and_oversize_projections() {
     assert_eq!(payload(&[1, 2, 3], &cfg), Err("view_malformed"));
 }
 
+#[test]
+fn classification_checks_recognized_projection_fields_for_consistency() {
+    let cfg = cfg();
+    let document = conversation(&[("user", "latest")]);
+    let with_fields = |fields: &[(&str, &str)], document: &str| {
+        let mut w = Reply::new();
+        for (key, value) in fields {
+            w.put_pair(tag::P_FIELD, key, value.as_bytes()).unwrap();
+        }
+        w.put_fact_text(S_CONTENT_TYPE, READS_CONTENT_TYPE).unwrap();
+        w.put(tag::CONTENT, document.as_bytes()).unwrap();
+        payload(w.as_bytes(), &cfg)
+    };
+
+    assert!(with_fields(&[(FIELD_TEXT_COMPLETE, "1")], &document).is_ok());
+    assert_eq!(
+        with_fields(&[], &document),
+        Err("incomplete_text_projection")
+    );
+    assert!(with_fields(
+        &[
+            (FIELD_TEXT_COMPLETE, "1"),
+            (FIELD_TEXT_COMPLETE, "01"),
+            (FIELD_TOOL_COUNT, "0"),
+            (FIELD_TOOL_COUNT, "00"),
+            (FIELD_HAS_TOOLS, "0"),
+            (FIELD_HAS_TOOLS, "00"),
+            ("other", "first"),
+            ("other", "second"),
+        ],
+        &document
+    )
+    .is_ok());
+
+    for field in [FIELD_TOOL_COUNT, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE] {
+        for values in [["0", "1"], ["1", "0"]] {
+            assert_eq!(
+                with_fields(&[(field, values[0]), (field, values[1])], &document),
+                Err("view_malformed"),
+                "{field} {values:?}"
+            );
+        }
+    }
+    assert_eq!(
+        with_fields(
+            &[(FIELD_TEXT_COMPLETE, "1"), (FIELD_HAS_TOOLS, "1")],
+            &document
+        ),
+        Err("unsupported_tool_projection")
+    );
+    assert_eq!(
+        with_fields(
+            &[
+                (FIELD_TEXT_COMPLETE, "1"),
+                (FIELD_TOOL_COUNT, "1"),
+                (FIELD_HAS_TOOLS, "0"),
+            ],
+            "not JSON"
+        ),
+        Err("unsupported_tool_projection")
+    );
+}
+
+#[test]
+fn classification_requires_any_top_level_tools_array_to_be_empty() {
+    let cfg = cfg();
+    let text_only = conversation(&[("user", "latest")]);
+    let want = payload(&view(0, true, Some(&text_only), &[]), &cfg).unwrap();
+    for document in [
+        r#"{"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"messages":[{"role":"user","content":"latest","tools":[{}]}]}"#,
+    ] {
+        assert_eq!(
+            payload(&view(0, true, Some(document), &[]), &cfg).unwrap(),
+            want
+        );
+    }
+    let with_tools =
+        r#"{"messages":[{"role":"user","content":"latest"}],"tools":[{"name":"lookup"}]}"#;
+    assert_eq!(
+        payload(&view(0, true, Some(with_tools), &[]), &cfg),
+        Err("unsupported_tool_projection")
+    );
+    for malformed in [
+        r#"{"tools":null,"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":{},"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[],"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[{}],"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[{}],"messages":[{"role":"user","content":"latest"}]} trailing"#,
+    ] {
+        assert_eq!(
+            payload(&view(0, true, Some(malformed), &[]), &cfg),
+            Err("unsupported_message_projection"),
+            "{malformed}"
+        );
+    }
+}
+
 /// The document is read where it lies: what is outside the window is passed over, and a shape this hook does
 /// not read is refused wherever it is.
 #[test]
@@ -357,6 +457,49 @@ fn classification_preference_never_invents_a_candidate() {
         prefer(Reply::new(), &cut, easy).unwrap().abstained,
         Some("view_malformed")
     );
+}
+
+#[test]
+fn classification_preference_checks_nested_records_even_in_unselected_candidates() {
+    let cfg = cfg();
+    let v = standard();
+    let mut candidates = Records::new(&v)
+        .map(Result::unwrap)
+        .filter(|record| record.tag == tag::CANDIDATE);
+    let selected_record = candidates.next().unwrap();
+    let other_record = candidates.next().unwrap();
+    let (selected, selected_tail) = selected_record.pod_tail::<CandidateRec>().unwrap();
+    let (other, _) = other_record.pod_tail::<CandidateRec>().unwrap();
+    let with_other_tail = |nested: &[u8]| {
+        let mut w = Reply::new();
+        w.put_pod_tail(tag::CANDIDATE, &selected, selected_tail)
+            .unwrap();
+        w.put_pod_tail(tag::CANDIDATE, &other, nested).unwrap();
+        prefer(Reply::new(), w.as_bytes(), &cfg.tiers[0]).unwrap()
+    };
+
+    let mut valid = Reply::new();
+    valid.put_text(tag::C_MEMBER, "large").unwrap();
+    valid.put(tag::CONTENT, &[0xff]).unwrap();
+    assert_eq!(order_of(&with_other_tail(valid.as_bytes())), Some(vec![9]));
+
+    let mut truncated = valid.as_bytes().to_vec();
+    truncated.extend_from_slice(&[1, 2, 3]);
+    let mut duplicate = Reply::new();
+    duplicate.put_text(tag::C_MEMBER, "large").unwrap();
+    duplicate.put_text(tag::C_MEMBER, "large").unwrap();
+    let mut invalid_text = Reply::new();
+    invalid_text.put(tag::C_MEMBER, &[0xff]).unwrap();
+    for nested in [
+        &[][..],
+        truncated.as_slice(),
+        duplicate.as_bytes(),
+        invalid_text.as_bytes(),
+    ] {
+        let answer = with_other_tail(nested);
+        assert_eq!(answer.abstained, Some("view_malformed"));
+        assert_eq!(order_of(&answer), None);
+    }
 }
 
 #[test]
