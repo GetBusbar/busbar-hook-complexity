@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The hook's door: the `Hook` kind over the pure half in `routing` (IF §8.4). The classifier is asked
-//! through `on_io` (an opinion that needs I/O), once per call; the view and the answer are records.
+//! through `on_io` (an opinion that needs I/O), at most once per call; the view and the answer are records.
 
 use crate::config::Config;
 use crate::routing::{self, Answer};
@@ -71,18 +71,22 @@ fn no_opinion(reason: &'static str) -> Result<Answer, Full> {
     routing::abstain(Reply::with_capacity(16), reason)
 }
 
-/// One routing decision. The hook builds the request from the view, asks the classifier once, judges its
-/// answer, and orders the view's candidates by the chosen tier; every refusal along the way is an abstain with
-/// its reason. The request and the answer share one block, wiped between the two.
+/// One routing decision. The hook builds the request, checks that some configured tier could rank a candidate,
+/// then asks the classifier once and orders the candidates for its chosen tier. A refusal abstains with its
+/// reason. The request and the answer share one block, wiped between the two.
 pub(crate) async fn decide<C: Child, V: ViewBytes>(
     child: &C,
     cfg: &Config,
+    tail: &[u8],
     view: V,
 ) -> Result<Answer, Full> {
-    let request = match view.with(|bytes| routing::request(bytes, cfg)) {
+    let request = match view.with(|bytes| routing::request(bytes, cfg, tail)) {
         Ok(request) => request,
         Err(reason) => return no_opinion(reason),
     };
+    if let Err(reason) = view.with(|bytes| routing::check_candidates(bytes, cfg)) {
+        return routing::abstain(request.finish(), reason);
+    }
     let answer = answered(child.ask(request.as_bytes()).await);
     let reply = request.finish();
     match answer.and_then(|answer| routing::classify(&answer, cfg)) {
@@ -94,6 +98,7 @@ pub(crate) async fn decide<C: Child, V: ViewBytes>(
 /// The hook instance: immutable settings and the child request's fixed tail, serialised once at open.
 pub struct Complexity {
     config: Config,
+    tail: Vec<u8>,
 }
 
 impl Complexity {
@@ -101,7 +106,7 @@ impl Complexity {
     /// the one parse `check` and `open` share.
     fn load(settings: &[u8]) -> Result<Self, Fail> {
         match Config::parse(settings) {
-            Ok(config) => Ok(Complexity { config }),
+            Ok((config, tail)) => Ok(Complexity { config, tail }),
             Err(e) => Err(Fail::refused_because(refused::R_CONFIG, e)),
         }
     }
@@ -110,7 +115,7 @@ impl Complexity {
 impl Hook for Complexity {
     async fn on_io(&self, h: &'static Host, point: u32, view: ChainBytes) -> Result<Reply, Fail> {
         let answer = match point {
-            hook::POINT_ROUTE => decide(&HostChild(h), &self.config, view).await,
+            hook::POINT_ROUTE => decide(&HostChild(h), &self.config, &self.tail, view).await,
             _ => no_opinion("point_not_served"),
         }?;
         if let Some(reason) = answer.abstained {

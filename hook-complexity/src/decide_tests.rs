@@ -3,10 +3,12 @@
 
 use crate::config::Config;
 use crate::door::ViewBytes;
-use crate::fixture::{order_of, standard, SETTINGS};
+use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
 use crate::routing::Answer;
 use crate::{decide, Child};
+use busbar_plugin_abi::hook::{tag, CandidateRec};
 use busbar_plugin_abi::need::need::{ChildAnswer, NeedErr};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use std::future::Future;
 use std::pin::{pin, Pin};
@@ -83,8 +85,8 @@ const EASY: &str =
     r#"{"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}"#;
 
 fn run<C: Child>(child: &C, view: impl ViewBytes) -> (Answer, usize) {
-    let cfg = Config::parse(SETTINGS.as_bytes()).unwrap();
-    let (answer, polls) = block_on(decide(child, &cfg, view));
+    let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
+    let (answer, polls) = block_on(decide(child, &cfg, &tail, view));
     (answer.unwrap(), polls)
 }
 
@@ -97,8 +99,7 @@ fn the_child_is_asked_once_and_the_tier_orders_its_candidates() {
     assert_eq!(polls, 2, "parked once, resumed once");
     let asked = child.asked.lock().unwrap();
     assert_eq!(asked.len(), 1, "one child submission despite the park");
-    assert!(asked[0].starts_with(br#"{"messages":[{"role":"assistant","text":"context"}"#));
-    assert!(asked[0].ends_with(br#""model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#));
+    assert_eq!(asked[0].as_slice(), STANDARD_REQUEST);
 }
 
 #[test]
@@ -119,6 +120,74 @@ fn the_hook_decides_an_easy_request_to_the_small_pool_and_a_hard_one_not() {
         Some(vec![2]),
         "hard: never the small member"
     );
+}
+
+#[test]
+fn the_child_is_unneeded_without_any_candidate_named_by_a_tier() {
+    let child = Scripted::answering(EASY);
+    let document = conversation(&[("user", "latest")]);
+    for members in [&[][..], &[(0, "medium"), (1, "other")][..]] {
+        let bytes = view(0, true, Some(&document), members);
+        let (answer, polls) = run(&child, bytes.as_slice());
+        assert_eq!(answer.abstained, Some("no_candidates_match_any_tier"));
+        assert_eq!(order_of(&answer), None);
+        assert_eq!(polls, 1);
+    }
+    assert!(child.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_child_can_choose_a_tier_after_an_unrelated_candidate() {
+    let document = conversation(&[("user", "latest")]);
+    let bytes = view(0, true, Some(&document), &[(1, "medium"), (8, "large")]);
+    let hard = Scripted::answering(&EASY.replace("easy", "hard"));
+    let (answer, polls) = run(&hard, bytes.as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(order_of(&answer), Some(vec![8]));
+    assert_eq!(polls, 2);
+    assert_eq!(hard.asked.lock().unwrap().len(), 1);
+
+    let easy = Scripted::answering(EASY);
+    let (answer, _) = run(&easy, bytes.as_slice());
+    assert_eq!(answer.abstained, Some("no_authorized_candidates"));
+    assert_eq!(order_of(&answer), None);
+    assert_eq!(easy.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_candidate_without_a_member_abstains_before_the_child_even_after_a_match() {
+    let child = Scripted::answering(EASY);
+    let source = standard();
+    let mut bytes = Reply::new();
+    for record in Records::new(&source) {
+        let record = record.unwrap();
+        if record.tag == tag::CANDIDATE {
+            let (head, _) = record.pod_tail::<CandidateRec>().unwrap();
+            if head.index == 2 {
+                bytes.put_pod(tag::CANDIDATE, &head).unwrap();
+                continue;
+            }
+        }
+        bytes.put(record.tag, record.body).unwrap();
+    }
+    let (answer, polls) = run(&child, bytes.as_bytes());
+    assert_eq!(answer.abstained, Some("view_malformed"));
+    assert_eq!(order_of(&answer), None);
+    assert_eq!(polls, 1);
+    assert!(child.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_request_size_limit_takes_precedence_over_a_disjoint_candidate_set() {
+    let child = Scripted::answering(EASY);
+    // The message window fits. Appending the classifier model and tiers exceeds the default limit.
+    let document = conversation(&[("user", &"a".repeat(16_300))]);
+    let bytes = view(0, true, Some(&document), &[(1, "medium")]);
+    let (answer, polls) = run(&child, bytes.as_slice());
+    assert_eq!(answer.abstained, Some("input_byte_limit"));
+    assert_eq!(order_of(&answer), None);
+    assert_eq!(polls, 1);
+    assert!(child.asked.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -145,7 +214,7 @@ fn a_refusal_or_a_bad_answer_abstains_and_a_bad_request_never_reaches_the_child(
         Some("low_confidence")
     );
     let never = Scripted::answering(EASY);
-    let tools = crate::fixture::view(1, true, None, &[]);
+    let tools = view(1, true, None, &[]);
     assert_eq!(
         run(&never, tools.as_slice()).0.abstained,
         Some("unsupported_tool_projection")
