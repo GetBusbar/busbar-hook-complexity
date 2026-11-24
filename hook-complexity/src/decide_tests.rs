@@ -83,8 +83,8 @@ const EASY: &str =
     r#"{"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}"#;
 
 fn run<C: Child>(child: &C, view: impl ViewBytes) -> (Answer, usize) {
-    let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
-    let (answer, polls) = block_on(decide(child, &cfg, &tail, view));
+    let cfg = Config::parse(SETTINGS.as_bytes()).unwrap();
+    let (answer, polls) = block_on(decide(child, &cfg, view));
     (answer.unwrap(), polls)
 }
 

@@ -27,7 +27,7 @@ fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
         assert!(refused(&bad), "{bad}");
     }
     assert!(matches!(
-        Config::parse(GOOD.as_bytes()).unwrap().0.missing_confidence,
+        Config::parse(GOOD.as_bytes()).unwrap().missing_confidence,
         MissingConfidence::Abstain
     ));
 }
@@ -44,7 +44,7 @@ fn the_input_bound_counts_what_a_request_carries_not_the_candidates() {
         &format!(r#""candidates":[{}]"#, selectors.join(",")),
     );
     assert!(wide.len() > 256, "the settings alone are past the bound");
-    let (_, tail) = Config::parse(wide.as_bytes()).unwrap();
+    let tail = Config::parse(wide.as_bytes()).unwrap().tail;
     assert!(tail.len() <= 256 && !tail.windows(9).any(|w| w == b"candidate"));
     let long = with(r#""max_input_bytes":256"#).replace(
         r#""description":"simple""#,
