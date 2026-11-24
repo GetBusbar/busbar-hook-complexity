@@ -8,6 +8,7 @@
   "properties": {
     "classifier_model": {
       "type": "string",
+      "description": "Model identifier sent in the classification request. Must be 1 to 256 UTF-8 bytes long.",
       "minLength": 1,
       "maxLength": 256
     },
@@ -32,6 +33,7 @@
     },
     "max_input_bytes": {
       "type": "integer",
+      "description": "Byte limit for the entire serialized child request, including JSON escaping. The hook refuses the settings at open unless the fixed request metadata and one user message with a single unescaped ASCII character fit.",
       "minimum": 256,
       "maximum": 65536,
       "default": 16384
@@ -51,11 +53,13 @@
         "properties": {
           "label": {
             "type": "string",
+            "description": "Tier label. Must be 1 to 128 UTF-8 bytes long and distinct across tiers.",
             "minLength": 1,
             "maxLength": 128
           },
           "description": {
             "type": "string",
+            "description": "Tier description. Must be 1 to 4096 UTF-8 bytes long.",
             "minLength": 1,
             "maxLength": 4096
           },
@@ -64,6 +68,7 @@
             "maxItems": 16,
             "items": {
               "type": "string",
+              "description": "Tier example. Must be at most 4096 UTF-8 bytes long.",
               "maxLength": 4096
             }
           },
@@ -73,6 +78,7 @@
             "maxItems": 128,
             "items": {
               "type": "string",
+              "description": "Candidate selector. Must be 1 to 256 UTF-8 bytes long.",
               "minLength": 1,
               "maxLength": 256
             }

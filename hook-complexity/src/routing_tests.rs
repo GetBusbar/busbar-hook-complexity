@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::config::{Config, MissingConfidence};
-use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
+use crate::config::{Config, MissingConfidence, MAX_TIERS};
+use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
 use crate::routing::{
-    abstain, classify, prefer, request, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
+    abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
+    FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
 };
-use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN};
+use busbar_plugin_abi::hook::{
+    tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
+};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
-    Config::parse(SETTINGS.as_bytes()).unwrap()
+    Config::parse(SETTINGS.as_bytes()).unwrap().0
 }
 
 fn payload(view: &[u8], cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    request(view, cfg).map(|request| request.as_bytes().to_vec())
+    let tail = cfg.tail().expect("test settings fit the byte limit");
+    request(view, cfg, &tail).map(|request| request.as_bytes().to_vec())
 }
 
 fn answer(confidence: &str) -> Vec<u8> {
@@ -22,6 +26,12 @@ fn answer(confidence: &str) -> Vec<u8> {
         r#"{{"version":1,"label":"easy","confidence":{confidence},"source":"jev","schema":"jev-choice-v1"}}"#
     )
     .into_bytes()
+}
+
+fn choice_with_probabilities(probabilities: &str) -> String {
+    format!(
+        r#"{{"version":1,"label":"easy","probabilities":{probabilities},"source":"jev","schema":"jev-choice-v1"}}"#
+    )
 }
 
 #[test]
@@ -42,25 +52,46 @@ fn classification_confidence_threshold_is_inclusive_and_missing_abstains() {
             "{confidence}"
         );
     }
+    let missing = choice_with_probabilities(r#"{"easy":0.9,"hard":0.1}"#);
+    assert_eq!(
+        classify(missing.as_bytes(), &cfg).err(),
+        Some("missing_confidence")
+    );
+    let low = missing.replacen('{', r#"{"confidence":0.2,"#, 1);
+    assert_eq!(classify(low.as_bytes(), &cfg).err(), Some("low_confidence"));
 }
 
 #[test]
 fn classification_malformed_probability_schema_never_becomes_confidence() {
     let mut cfg = cfg();
     cfg.missing_confidence = MissingConfidence::Accept;
-    for (probabilities, accepted) in [
-        (r#"{"easy":0.9,"hard":0.1}"#, true),
-        (r#"{"e\u0061sy":0.9,"hard":0.1}"#, true),
-        (r#"{"easy":0.9}"#, false),
-        (r#"{"easy":0.9,"hard":0.9}"#, false),
-        (r#"{"easy":0.1,"hard":0.9}"#, false),
+    for (probabilities, expected) in [
+        ("null", Ok("easy")),
+        (r#"{"easy":0.9,"hard":0.1}"#, Ok("easy")),
+        (r#"{"easy":0.5,"hard":0.5}"#, Ok("easy")),
+        (r#"{"\u0065asy":0.9,"hard":0.1}"#, Ok("easy")),
+        (r#"{"easy":0.9}"#, Err("invalid_probability_schema")),
+        (
+            r#"{"easy":0.9,"hard":0.9}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.1,"hard":0.9}"#,
+            Err("choice_contradicts_probabilities"),
+        ),
+        (
+            r#"{"easy":0.9,"\u0065asy":0.9,"hard":0.1}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.9,"easy":0.9,"hard":"0.1"}"#,
+            Err("malformed_result"),
+        ),
     ] {
-        let bytes = format!(
-            r#"{{"version":1,"label":"easy","probabilities":{probabilities},"source":"jev","schema":"jev-choice-v1"}}"#
-        );
+        let answer = choice_with_probabilities(probabilities);
         assert_eq!(
-            classify(bytes.as_bytes(), &cfg).is_ok(),
-            accepted,
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected,
             "{probabilities}"
         );
     }
@@ -68,24 +99,114 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
     assert_eq!(classify(unknown, &cfg).err(), Some("unknown_tier"));
     // A label the classifier wrote with an escape names the same tier.
     let escaped =
-        br#"{"version":1,"label":"e\u0061sy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
+        br#"{"version":1,"label":"\u0065asy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
     assert_eq!(classify(escaped, &cfg).map(|tier| &*tier.label), Ok("easy"));
+    assert_eq!(
+        classify(&answer("1"), &cfg).map(|tier| tier.label.as_str()),
+        Ok("easy")
+    );
 }
 
 #[test]
-fn unordered_config_keeps_wire_order_and_accepts_probabilities_in_any_order() {
-    let settings = SETTINGS.replace("easy", "soft");
-    let cfg = Config::parse(settings.as_bytes()).unwrap();
-    let tail = std::str::from_utf8(&cfg.tail).unwrap();
-    assert!(tail.find(r#""label":"soft""#).unwrap() < tail.find(r#""label":"hard""#).unwrap());
-    let result = br#"{"version":1,"label":"soft","confidence":1,"probabilities":{"soft":0.9,"hard":0.1},"source":"jev","schema":"jev-choice-v1"}"#;
-    assert_eq!(classify(result, &cfg).map(|tier| &*tier.label), Ok("soft"));
+fn classification_accepts_inclusive_probability_sum_boundaries() {
+    let mut cfg = cfg();
+    cfg.missing_confidence = MissingConfidence::Accept;
+    for (probabilities, expected) in [
+        (r#"{"easy":0.6,"hard":0.399999}"#, Ok("easy")),
+        (r#"{"easy":0.55,"hard":0.450001}"#, Ok("easy")),
+        (
+            r#"{"easy":0.6,"hard":0.399998999}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.55,"hard":0.450001001}"#,
+            Err("invalid_probability_schema"),
+        ),
+    ] {
+        let answer = choice_with_probabilities(probabilities);
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected,
+            "{probabilities}"
+        );
+    }
+}
+
+#[test]
+fn classification_rejects_unknown_result_fields() {
+    let result = br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1","extra":true}"#;
+    assert_eq!(classify(result, &cfg()).err(), Some("malformed_result"));
+}
+
+#[test]
+fn classification_bounds_probability_entries_and_checks_surplus_values() {
+    let mut settings = SETTINGS.strip_suffix("]}").unwrap().to_owned();
+    let mut entries = String::from(r#""easy":1,"hard":0"#);
+    for index in 2..MAX_TIERS {
+        let label = format!("tier-{index}");
+        entries.push_str(&format!(r#","{label}":0"#));
+        settings.push_str(&format!(
+            r#",{{"label":"{label}","description":"Another tier","candidates":["small"]}}"#
+        ));
+    }
+    settings.push_str(r#"],"missing_confidence":"accept"}"#);
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
+
+    for (surplus, expected) in [
+        ("", Ok("easy")),
+        (r#","extra":0"#, Err("invalid_probability_schema")),
+        (r#","extra":0,"other":false"#, Err("malformed_result")),
+    ] {
+        let answer = choice_with_probabilities(&format!("{{{entries}{surplus}}}"));
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn classification_requires_a_supported_version_and_matching_source_schema() {
+    let cfg = cfg();
+    for (version, source, schema) in [
+        (2, "jev", "jev-choice-v1"),
+        (1, "jev", "nanojev-choice-v1"),
+        (1, "nanojev", "jev-choice-v1"),
+    ] {
+        let result = format!(
+            r#"{{"version":{version},"label":"easy","confidence":1,"source":"{source}","schema":"{schema}"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unsupported_result_schema"),
+            "{result}"
+        );
+    }
+    let nanojev = br#"{"version":1,"label":"easy","confidence":1,"source":"nanojev","schema":"nanojev-choice-v1"}"#;
+    assert_eq!(classify(nanojev, &cfg).map(|tier| &*tier.label), Ok("easy"));
 }
 
 #[test]
 fn classification_window_is_latest_user_and_bounded_history() {
-    let want = r#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
-    assert_eq!(payload(&standard(), &cfg()).unwrap(), want.as_bytes());
+    let cfg = cfg();
+    assert_eq!(payload(&standard(), &cfg).unwrap(), STANDARD_REQUEST);
+
+    let older = "a".repeat(4 * cfg.max_input_bytes);
+    let document = conversation(&[
+        ("user", &older),
+        ("assistant", "context"),
+        ("user", "latest"),
+    ]);
+    assert_eq!(
+        payload(&view(0, true, Some(&document), &[]), &cfg).unwrap(),
+        STANDARD_REQUEST
+    );
+
+    let settings = SETTINGS.replacen(r#""previous_messages":1,"#, "", 1);
+    let (default_history, _) = Config::parse(settings.as_bytes()).unwrap();
+    assert!(payload(&standard(), &default_history)
+        .unwrap()
+        .starts_with(br#"{"messages":[{"role":"user","text":"latest"}],"model":"#));
 }
 
 #[test]
@@ -127,6 +248,104 @@ fn classification_skips_ungranted_incomplete_tool_and_oversize_projections() {
     assert_eq!(payload(&[1, 2, 3], &cfg), Err("view_malformed"));
 }
 
+#[test]
+fn classification_checks_recognized_projection_fields_for_consistency() {
+    let cfg = cfg();
+    let document = conversation(&[("user", "latest")]);
+    let with_fields = |fields: &[(&str, &str)], document: &str| {
+        let mut w = Reply::new();
+        for (key, value) in fields {
+            w.put_pair(tag::P_FIELD, key, value.as_bytes()).unwrap();
+        }
+        w.put_fact_text(S_CONTENT_TYPE, READS_CONTENT_TYPE).unwrap();
+        w.put(tag::CONTENT, document.as_bytes()).unwrap();
+        payload(w.as_bytes(), &cfg)
+    };
+
+    assert!(with_fields(&[(FIELD_TEXT_COMPLETE, "1")], &document).is_ok());
+    assert_eq!(
+        with_fields(&[], &document),
+        Err("incomplete_text_projection")
+    );
+    assert!(with_fields(
+        &[
+            (FIELD_TEXT_COMPLETE, "1"),
+            (FIELD_TEXT_COMPLETE, "01"),
+            (FIELD_TOOL_COUNT, "0"),
+            (FIELD_TOOL_COUNT, "00"),
+            (FIELD_HAS_TOOLS, "0"),
+            (FIELD_HAS_TOOLS, "00"),
+            ("other", "first"),
+            ("other", "second"),
+        ],
+        &document
+    )
+    .is_ok());
+
+    for field in [FIELD_TOOL_COUNT, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE] {
+        for values in [["0", "1"], ["1", "0"]] {
+            assert_eq!(
+                with_fields(&[(field, values[0]), (field, values[1])], &document),
+                Err("view_malformed"),
+                "{field} {values:?}"
+            );
+        }
+    }
+    assert_eq!(
+        with_fields(
+            &[(FIELD_TEXT_COMPLETE, "1"), (FIELD_HAS_TOOLS, "1")],
+            &document
+        ),
+        Err("unsupported_tool_projection")
+    );
+    assert_eq!(
+        with_fields(
+            &[
+                (FIELD_TEXT_COMPLETE, "1"),
+                (FIELD_TOOL_COUNT, "1"),
+                (FIELD_HAS_TOOLS, "0"),
+            ],
+            "not JSON"
+        ),
+        Err("unsupported_tool_projection")
+    );
+}
+
+#[test]
+fn classification_requires_any_top_level_tools_array_to_be_empty() {
+    let cfg = cfg();
+    let text_only = conversation(&[("user", "latest")]);
+    let want = payload(&view(0, true, Some(&text_only), &[]), &cfg).unwrap();
+    for document in [
+        r#"{"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"messages":[{"role":"user","content":"latest","tools":[{}]}]}"#,
+    ] {
+        assert_eq!(
+            payload(&view(0, true, Some(document), &[]), &cfg).unwrap(),
+            want
+        );
+    }
+    let with_tools =
+        r#"{"messages":[{"role":"user","content":"latest"}],"tools":[{"name":"lookup"}]}"#;
+    assert_eq!(
+        payload(&view(0, true, Some(with_tools), &[]), &cfg),
+        Err("unsupported_tool_projection")
+    );
+    for malformed in [
+        r#"{"tools":null,"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":{},"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[],"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[{}],"tools":[],"messages":[{"role":"user","content":"latest"}]}"#,
+        r#"{"tools":[{}],"messages":[{"role":"user","content":"latest"}]} trailing"#,
+    ] {
+        assert_eq!(
+            payload(&view(0, true, Some(malformed), &[]), &cfg),
+            Err("unsupported_message_projection"),
+            "{malformed}"
+        );
+    }
+}
+
 /// The document is read where it lies: what is outside the window is passed over, and a shape this hook does
 /// not read is refused wherever it is.
 #[test]
@@ -155,6 +374,8 @@ fn classification_reads_the_document_in_place() {
         r#"{"messages":[{"role":"user"}]}"#,
         r#"{"messages":[{"content":"y"}]}"#,
         r#"{"messages":[{"role":"user","role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"assistant","role":"assistant","content":"old"},{"role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"assistant","content":"old","content":"older"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":"user","content":null},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":7,"content":"y"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":{"role":"user","content":"y"}}"#,
@@ -282,9 +503,56 @@ fn classification_preference_never_invents_a_candidate() {
 }
 
 #[test]
-fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
+fn classification_preference_checks_nested_records_even_in_unselected_candidates() {
     let cfg = cfg();
-    let both = view(0, true, None, &[(9, "small"), (2, "not-authorized")]);
+    let v = standard();
+    let mut candidates = Records::new(&v)
+        .map(Result::unwrap)
+        .filter(|record| record.tag == tag::CANDIDATE);
+    let selected_record = candidates.next().unwrap();
+    let other_record = candidates.next().unwrap();
+    let (selected, selected_tail) = selected_record.pod_tail::<CandidateRec>().unwrap();
+    let (other, _) = other_record.pod_tail::<CandidateRec>().unwrap();
+    let with_other_tail = |nested: &[u8]| {
+        let mut w = Reply::new();
+        w.put_pod_tail(tag::CANDIDATE, &selected, selected_tail)
+            .unwrap();
+        w.put_pod_tail(tag::CANDIDATE, &other, nested).unwrap();
+        prefer(Reply::new(), w.as_bytes(), &cfg.tiers[0]).unwrap()
+    };
+
+    let mut valid = Reply::new();
+    valid.put_text(tag::C_MEMBER, "large").unwrap();
+    valid.put(tag::CONTENT, &[0xff]).unwrap();
+    assert_eq!(order_of(&with_other_tail(valid.as_bytes())), Some(vec![9]));
+
+    let mut truncated = valid.as_bytes().to_vec();
+    truncated.extend_from_slice(&[1, 2, 3]);
+    let mut duplicate = Reply::new();
+    duplicate.put_text(tag::C_MEMBER, "large").unwrap();
+    duplicate.put_text(tag::C_MEMBER, "large").unwrap();
+    let mut invalid_text = Reply::new();
+    invalid_text.put(tag::C_MEMBER, &[0xff]).unwrap();
+    for nested in [
+        &[][..],
+        truncated.as_slice(),
+        duplicate.as_bytes(),
+        invalid_text.as_bytes(),
+    ] {
+        let answer = with_other_tail(nested);
+        assert_eq!(answer.abstained, Some("view_malformed"));
+        assert_eq!(order_of(&answer), None);
+    }
+}
+
+#[test]
+fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
+    let settings = SETTINGS.replace(
+        r#""candidates":["small","not-authorized"]"#,
+        r#""candidates":["small","medium","small"]"#,
+    );
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
+    let both = view(0, true, None, &[(9, "small"), (2, "medium")]);
     let out = prefer(Reply::new(), &both, &cfg.tiers[0]).unwrap();
     assert_eq!(order_of(&out), Some(vec![9, 2]));
     let order = Records::new(out.records.as_bytes())
@@ -297,9 +565,31 @@ fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() 
     let out = abstain(Reply::new(), "low_confidence").unwrap();
     assert_eq!(out.abstained, Some("low_confidence"));
     let mut recs = Records::new(out.records.as_bytes());
-    let v: Verdict = recs.next().unwrap().unwrap().pod().unwrap();
+    let verdict = recs.next().unwrap().unwrap();
+    assert_eq!(verdict.tag, tag::VERDICT);
+    let v: Verdict = verdict.pod().unwrap();
     assert_eq!((v.verb, v.reject_status), (VERB_ABSTAIN, 0));
     assert!(recs.next().is_none());
+}
+
+#[test]
+fn order_fixture_rejects_a_partial_index() {
+    let mut records = Reply::new();
+    records
+        .put_pod(
+            tag::VERDICT,
+            &Verdict {
+                verb: VERB_PRIORITIZE,
+                reject_status: 0,
+            },
+        )
+        .unwrap();
+    records.put(tag::ORDER, &[9, 0, 0, 0, 0]).unwrap();
+    let answer = Answer {
+        records,
+        abstained: None,
+    };
+    assert_eq!(order_of(&answer), None);
 }
 
 #[test]

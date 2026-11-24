@@ -24,18 +24,11 @@ pub(crate) fn order_of(answer: &Answer) -> Option<Vec<u32>> {
         return None;
     }
     let order = recs.next()?.ok()?;
-    if order.tag != tag::ORDER || recs.next().is_some() {
+    let (words, trailing_bytes) = order.body.as_chunks::<4>();
+    if order.tag != tag::ORDER || !trailing_bytes.is_empty() || recs.next().is_some() {
         return None;
     }
-    Some(
-        order
-            .body
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
-            .collect(),
-    )
+    Some(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
 }
 
 /// A view with `tools` declared tools and the text-complete field when `complete` (projection fields), the
@@ -94,6 +87,8 @@ pub(crate) fn conversation(messages: &[(&str, &str)]) -> String {
 
 /// The two-tier settings every test starts from.
 pub(crate) const SETTINGS: &str = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
+
+pub(crate) const STANDARD_REQUEST: &[u8] = br#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
 
 /// A complete, tool-free view whose four messages end `user: latest`, `assistant: after`, with two candidates.
 pub(crate) fn standard() -> Vec<u8> {
