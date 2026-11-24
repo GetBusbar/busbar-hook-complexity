@@ -137,3 +137,114 @@ fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
         assert!(!text.contains("classifier"), "{text:?}");
     }
 }
+
+/// Tier examples are bounded as documented and carried, escaped, in every request's tail.
+#[test]
+fn tier_examples_are_bounded_and_carried_in_the_request() {
+    let with_examples = |examples: &str| {
+        GOOD.replacen(
+            r#""candidates":["small"]"#,
+            &format!(r#""examples":{examples},"candidates":["small"]"#),
+            1,
+        )
+    };
+    let (_, tail) = Config::parse(with_examples(r#"["a \"quote\"","b"]"#).as_bytes()).unwrap();
+    assert_eq!(
+        tail,
+        br#","model":"classifier","tiers":[{"description":"simple","examples":["a \"quote\"","b"],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#
+    );
+
+    let list = |n: usize| format!("[{}]", vec![r#""e""#; n].join(","));
+    assert!(!refused(&with_examples(&list(16))));
+    assert_eq!(
+        Config::parse(with_examples(&list(17)).as_bytes())
+            .err()
+            .as_deref(),
+        Some("tiers[0].examples must contain at most 16 items")
+    );
+    let one = |len: usize| format!(r#"["{}"]"#, "e".repeat(len));
+    assert!(!refused(&with_examples(&one(4_096))));
+    assert_eq!(
+        Config::parse(with_examples(&one(4_097)).as_bytes())
+            .err()
+            .as_deref(),
+        Some("tiers[0].examples[0] must be at most 4096 UTF-8 bytes long")
+    );
+}
+
+/// Every documented settings limit admits its bound and refuses one past it.
+#[test]
+fn settings_limits_admit_their_bounds_and_refuse_one_past() {
+    for field in [
+        r#""previous_messages":32"#,
+        r#""max_input_bytes":65536"#,
+        r#""min_confidence":0"#,
+        r#""min_confidence":1"#,
+    ] {
+        assert!(!refused(&with(field)), "{field}");
+    }
+    // Each limit names the setting that broke it.
+    for (field, expected) in [
+        (
+            r#""previous_messages":33"#,
+            "previous_messages must be 0 to 32",
+        ),
+        (
+            r#""max_input_bytes":255"#,
+            "max_input_bytes must be 256 to 65536",
+        ),
+    ] {
+        assert_eq!(
+            Config::parse(with(field).as_bytes()).err().as_deref(),
+            Some(expected)
+        );
+    }
+
+    let tiers = |n: usize| {
+        let mut settings = GOOD.strip_suffix("]}").unwrap().to_owned();
+        for index in 2..n {
+            settings.push_str(&format!(
+                r#",{{"label":"tier-{index}","description":"d","candidates":["c"]}}"#
+            ));
+        }
+        settings + "]}"
+    };
+    assert!(!refused(&tiers(32)));
+    assert_eq!(
+        Config::parse(tiers(33).as_bytes()).err().as_deref(),
+        Some("configure 2 to 32 tiers")
+    );
+    let one_tier = GOOD.replacen(
+        r#",{"label":"hard","description":"complex","candidates":["large"]}"#,
+        "",
+        1,
+    );
+    assert!(refused(&one_tier));
+
+    let text = |from: &str, key: &str, len: usize| {
+        GOOD.replacen(from, &format!(r#""{key}":"{}""#, "s".repeat(len)), 1)
+    };
+    for (from, key, max) in [
+        (
+            r#""classifier_model":"classifier""#,
+            "classifier_model",
+            256,
+        ),
+        (r#""label":"easy""#, "label", 128),
+        (r#""description":"simple""#, "description", 4_096),
+    ] {
+        assert!(!refused(&text(from, key, max)), "{key} at {max}");
+        assert!(refused(&text(from, key, max + 1)), "{key} past {max}");
+    }
+
+    let candidates = |list: &str| GOOD.replacen(r#""candidates":["small"]"#, list, 1);
+    let count = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!(r#""c{i}""#)).collect();
+        candidates(&format!(r#""candidates":[{}]"#, names.join(",")))
+    };
+    assert!(!refused(&count(128)));
+    assert!(refused(&count(129)));
+    let selector = |len: usize| candidates(&format!(r#""candidates":["{}"]"#, "s".repeat(len)));
+    assert!(!refused(&selector(256)));
+    assert!(refused(&selector(257)));
+}

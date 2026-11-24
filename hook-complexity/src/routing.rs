@@ -211,8 +211,9 @@ enum At {
 /// What one read of the document keeps. The document is read twice and no message is copied out of it: the
 /// first read finds the last `user` message, the second writes the window that ends there into the request.
 struct Scan<'o> {
-    /// The request and its byte limit (second read only), and the indices of the messages it takes.
+    /// The request and its byte limit (second read only).
     out: Option<(&'o mut Scratch, usize)>,
+    /// The indices of the messages the request takes.
     window: RangeInclusive<usize>,
     /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
     index: usize,
@@ -332,7 +333,8 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
                 scan.index += 1;
             }
             _ => {
-                scan.other::<A::Error>(at)?;
+                // Content parts are an array; an object is no shape of conversation1 anywhere in it.
+                scan.refuse::<A::Error>(UNSUPPORTED)?;
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             }
         }
@@ -471,10 +473,11 @@ pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch,
     if view.tool_count.unwrap_or(0) != 0 || view.has_tools.unwrap_or(0) != 0 {
         return Err(TOOLS_PRESENT);
     }
+    // Core lends the text-complete field only beside the content, so an ungranted prompt lacks both.
+    let document = view.content.ok_or("prompt_not_granted")?;
     if view.text_complete != Some(1) {
         return Err("incomplete_text_projection");
     }
-    let document = view.content.ok_or("prompt_not_granted")?;
     if view.content_type != Some(READS_CONTENT_TYPE) {
         return Err("unsupported_content_type");
     }

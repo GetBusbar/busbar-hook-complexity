@@ -135,11 +135,14 @@ impl Config {
         {
             return Err("min_confidence must be finite in [0, 1]".into());
         }
-        if self.previous_messages > 32 || !(256..=65_536).contains(&self.max_input_bytes) {
-            return Err("history or input byte limit out of bounds".into());
+        if self.previous_messages > 32 {
+            return Err("previous_messages must be 0 to 32".into());
+        }
+        if !(256..=65_536).contains(&self.max_input_bytes) {
+            return Err("max_input_bytes must be 256 to 65536".into());
         }
         if !(2..=MAX_TIERS).contains(&self.tiers.len()) {
-            return Err("configure 2..32 tiers".into());
+            return Err(format!("configure 2 to {MAX_TIERS} tiers"));
         }
         let mut labels = BTreeSet::new();
         for (index, tier) in self.tiers.iter().enumerate() {

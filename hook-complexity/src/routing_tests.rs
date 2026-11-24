@@ -133,6 +133,49 @@ fn classification_accepts_inclusive_probability_sum_boundaries() {
 }
 
 #[test]
+fn classification_probabilities_must_name_every_tier_within_the_unit_range() {
+    let mut cfg = cfg();
+    cfg.missing_confidence = MissingConfidence::Accept;
+    // Each sums to 1 with the chosen tier highest: only the key-set or the range check refuses it.
+    for probabilities in [r#"{"easy":0.5,"other":0.5}"#, r#"{"easy":1.5,"hard":-0.5}"#] {
+        let answer = choice_with_probabilities(probabilities);
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg).err(),
+            Some("invalid_probability_schema"),
+            "{probabilities}"
+        );
+    }
+}
+
+#[test]
+fn classification_confidence_uses_the_configured_minimum() {
+    let mut cfg = cfg();
+    for (minimum, confidence, expected) in [
+        (0.9, "0.89", Err("low_confidence")),
+        (0.9, "0.9", Ok("easy")),
+        (0.0, "0", Ok("easy")),
+        (1.0, "0.99", Err("low_confidence")),
+        (1.0, "1", Ok("easy")),
+    ] {
+        cfg.min_confidence = minimum;
+        assert_eq!(
+            classify(&answer(confidence), &cfg).map(|tier| tier.label.as_str()),
+            expected,
+            "{minimum} {confidence}"
+        );
+    }
+    // With the lowest minimum, a value outside [0, 1] is refused for its range, not its size.
+    cfg.min_confidence = 0.0;
+    for confidence in ["-0.1", "1.1"] {
+        assert_eq!(
+            classify(&answer(confidence), &cfg).err(),
+            Some("invalid_confidence"),
+            "{confidence}"
+        );
+    }
+}
+
+#[test]
 fn classification_rejects_unknown_result_fields() {
     let result = br#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1","extra":true}"#;
     assert_eq!(classify(result, &cfg()).err(), Some("malformed_result"));
@@ -213,10 +256,13 @@ fn classification_window_is_latest_user_and_bounded_history() {
 fn classification_skips_ungranted_incomplete_tool_and_oversize_projections() {
     let cfg = cfg();
     let convo = conversation(&[("user", "latest")]);
-    assert_eq!(
-        payload(&view(0, true, None, &[]), &cfg),
-        Err("prompt_not_granted")
-    );
+    // Core lends the text-complete field only beside the content: an ungranted prompt has neither.
+    for complete in [true, false] {
+        assert_eq!(
+            payload(&view(0, complete, None, &[]), &cfg),
+            Err("prompt_not_granted")
+        );
+    }
     assert_eq!(
         payload(&view(0, false, Some(&convo), &[]), &cfg),
         Err("incomplete_text_projection")
@@ -377,6 +423,7 @@ fn classification_reads_the_document_in_place() {
         r#"{"messages":[{"role":"assistant","role":"assistant","content":"old"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":"assistant","content":"old","content":"older"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":"user","content":null},{"role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"assistant","content":{"x":1}},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":7,"content":"y"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":{"role":"user","content":"y"}}"#,
         r#"{"messages":["user"]}"#,
