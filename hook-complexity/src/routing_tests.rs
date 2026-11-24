@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::config::{Config, MissingConfidence, MAX_TIERS};
-use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
+use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
 use crate::routing::{
     abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
     FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
@@ -52,6 +52,13 @@ fn classification_confidence_threshold_is_inclusive_and_missing_abstains() {
             "{confidence}"
         );
     }
+    let missing = choice_with_probabilities(r#"{"easy":0.9,"hard":0.1}"#);
+    assert_eq!(
+        classify(missing.as_bytes(), &cfg).err(),
+        Some("missing_confidence")
+    );
+    let low = missing.replacen('{', r#"{"confidence":0.2,"#, 1);
+    assert_eq!(classify(low.as_bytes(), &cfg).err(), Some("low_confidence"));
 }
 
 #[test]
@@ -182,8 +189,7 @@ fn classification_requires_a_supported_version_and_matching_source_schema() {
 #[test]
 fn classification_window_is_latest_user_and_bounded_history() {
     let cfg = cfg();
-    let want = r#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
-    assert_eq!(payload(&standard(), &cfg).unwrap(), want.as_bytes());
+    assert_eq!(payload(&standard(), &cfg).unwrap(), STANDARD_REQUEST);
 
     let older = "a".repeat(4 * cfg.max_input_bytes);
     let document = conversation(&[
@@ -193,8 +199,14 @@ fn classification_window_is_latest_user_and_bounded_history() {
     ]);
     assert_eq!(
         payload(&view(0, true, Some(&document), &[]), &cfg).unwrap(),
-        want.as_bytes()
+        STANDARD_REQUEST
     );
+
+    let settings = SETTINGS.replacen(r#""previous_messages":1,"#, "", 1);
+    let (default_history, _) = Config::parse(settings.as_bytes()).unwrap();
+    assert!(payload(&standard(), &default_history)
+        .unwrap()
+        .starts_with(br#"{"messages":[{"role":"user","text":"latest"}],"model":"#));
 }
 
 #[test]
@@ -362,6 +374,8 @@ fn classification_reads_the_document_in_place() {
         r#"{"messages":[{"role":"user"}]}"#,
         r#"{"messages":[{"content":"y"}]}"#,
         r#"{"messages":[{"role":"user","role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"assistant","role":"assistant","content":"old"},{"role":"user","content":"y"}]}"#,
+        r#"{"messages":[{"role":"assistant","content":"old","content":"older"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":"user","content":null},{"role":"user","content":"y"}]}"#,
         r#"{"messages":[{"role":7,"content":"y"},{"role":"user","content":"y"}]}"#,
         r#"{"messages":{"role":"user","content":"y"}}"#,
