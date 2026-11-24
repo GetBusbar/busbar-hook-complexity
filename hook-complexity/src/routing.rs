@@ -79,18 +79,21 @@ impl<'de> Deserialize<'de> for Probabilities {
 }
 
 /// The content document type this hook reads: the hook view's CONTENT is read only when the view states this
-/// type (`S_CONTENT_TYPE`, the type the projecting plane declares). Its shape is `{"messages": [{"role":
-/// "user"|"assistant", "content": <text>}, ..]}`; any other type is not this hook's to read, and it abstains.
+/// type (`S_CONTENT_TYPE`, the type the projecting plane declares). It reads messages with a text
+/// `content` and a `user` or `assistant` role, and abstains if the optional `tools` array is nonempty.
 pub(crate) const READS_CONTENT_TYPE: &str = "conversation1";
-/// The projection fields (`P_FIELD`, decimal text) this hook reads beside that document: the count of tools
-/// the request declares, and `1` when the document holds the request's whole text.
+/// The optional tool count projection field (`P_FIELD`, decimal text).
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
+/// The optional tool-presence projection field (`P_FIELD`, positive decimal text when tools are present).
+pub(crate) const FIELD_HAS_TOOLS: &str = "has_tools";
+/// The required text-completeness projection field (`P_FIELD`, decimal `1` when complete).
 pub(crate) const FIELD_TEXT_COMPLETE: &str = "request_text_complete";
 
-/// The parts of the view this hook reads: two projection fields, the content type and the content document.
+/// The parts of the view this hook reads: projection fields, the content type and the content document.
 struct View<'a> {
-    tool_count: u64,
-    text_complete: bool,
+    tool_count: Option<u64>,
+    has_tools: Option<u64>,
+    text_complete: Option<u64>,
     content_type: Option<&'a str>,
     content: Option<&'a [u8]>,
 }
@@ -98,8 +101,9 @@ struct View<'a> {
 impl<'a> View<'a> {
     fn read(bytes: &'a [u8]) -> Result<Self, &'static str> {
         let mut view = View {
-            tool_count: 0,
-            text_complete: false,
+            tool_count: None,
+            has_tools: None,
+            text_complete: None,
             content_type: None,
             content: None,
         };
@@ -117,10 +121,15 @@ impl<'a> View<'a> {
                 }
                 tag::P_FIELD => {
                     let (key, value) = rec.pair().map_err(|_| "view_malformed")?;
-                    match key {
-                        FIELD_TOOL_COUNT => view.tool_count = decimal(value)?,
-                        FIELD_TEXT_COMPLETE => view.text_complete = decimal(value)? == 1,
-                        _ => {}
+                    let field = match key {
+                        FIELD_TOOL_COUNT => &mut view.tool_count,
+                        FIELD_HAS_TOOLS => &mut view.has_tools,
+                        FIELD_TEXT_COMPLETE => &mut view.text_complete,
+                        _ => continue,
+                    };
+                    let value = decimal(value)?;
+                    if *field.get_or_insert(value) != value {
+                        return Err("view_malformed");
                     }
                 }
                 tag::CONTENT => view.content = Some(rec.body),
@@ -141,6 +150,8 @@ fn decimal(value: &[u8]) -> Result<u64, &'static str> {
 
 /// Why a conversation cannot be asked about: a shape this hook does not read.
 const UNSUPPORTED: &str = "unsupported_message_projection";
+/// Why a conversation cannot be asked about: the request declares tools.
+const TOOLS_PRESENT: &str = "unsupported_tool_projection";
 /// Why a request is not sent: it does not fit the configured bound.
 const TOO_LARGE: &str = "input_byte_limit";
 const MESSAGES_START: &[u8] = br#"{"messages":["#;
@@ -149,9 +160,10 @@ const MESSAGES_END: &[u8] = b"]";
 pub(crate) const MIN_MESSAGES_BYTES: usize =
     MESSAGES_START.len() + br#"{"role":"user","text":"x"}"#.len() + MESSAGES_END.len();
 
-/// A member name of the content document ([`READS_CONTENT_TYPE`]): the three this hook reads, or any other.
+/// A member name of the content document ([`READS_CONTENT_TYPE`]).
 enum Key {
     Messages,
+    Tools,
     Role,
     Content,
     Other,
@@ -168,6 +180,7 @@ impl<'de> Deserialize<'de> for Key {
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Key, E> {
                 Ok(match v {
                     "messages" => Key::Messages,
+                    "tools" => Key::Tools,
                     "role" => Key::Role,
                     "content" => Key::Content,
                     _ => Key::Other,
@@ -183,6 +196,7 @@ impl<'de> Deserialize<'de> for Key {
 enum At {
     Document,
     Messages,
+    Tools,
     Message,
     Role,
     Content,
@@ -198,6 +212,7 @@ struct Scan<'o> {
     index: usize,
     seen: u8,
     last_user: Option<usize>,
+    has_tools: bool,
     /// The first reason the request cannot be made.
     refused: Option<&'static str>,
 }
@@ -241,7 +256,11 @@ struct Reader<'s, 'o> {
 impl<'de> DeserializeSeed<'de> for Reader<'_, '_> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_any(self)
+        if matches!(self.at, At::Tools) {
+            d.deserialize_seq(self)
+        } else {
+            d.deserialize_any(self)
+        }
     }
 }
 
@@ -254,16 +273,21 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
         let Reader { at, scan } = self;
         match at {
             At::Document => {
-                let mut found = false;
+                let mut seen_messages = false;
+                let mut seen_tools = false;
                 while let Some(key) = map.next_key::<Key>()? {
-                    if !matches!(key, Key::Messages) {
-                        map.next_value::<IgnoredAny>()?;
-                        continue;
-                    }
-                    if std::mem::replace(&mut found, true) {
+                    let (at, seen) = match key {
+                        Key::Messages => (At::Messages, &mut seen_messages),
+                        Key::Tools if scan.out.is_none() => (At::Tools, &mut seen_tools),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    if std::mem::replace(seen, true) {
                         scan.refuse::<A::Error>(UNSUPPORTED)?;
                     }
-                    map.next_value_seed(scan.at(At::Messages))?;
+                    map.next_value_seed(scan.at(at))?;
                 }
             }
             At::Message => {
@@ -310,6 +334,13 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let Reader { at, scan } = self;
+        if matches!(at, At::Tools) {
+            // Consume the array so the first pass still checks the enclosing document.
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                scan.has_tools = true;
+            }
+            return Ok(());
+        }
         if !matches!(at, At::Messages) {
             scan.other::<A::Error>(at)?;
             while seq.next_element::<IgnoredAny>()?.is_some() {}
@@ -343,7 +374,7 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
         // Only the second read writes, and only a message the request takes reaches it here.
         if let Some((out, limit)) = scan.out.as_ref() {
             if !asked {
-                return scan.refuse(UNSUPPORTED);
+                return scan.refuse::<A::Error>(UNSUPPORTED)?;
             }
             // Escaping can only increase the size of the text, which also needs two quotes.
             if v.len().saturating_add(2) > *limit - out.as_bytes().len() {
@@ -367,6 +398,7 @@ fn read(
         index: 0,
         seen: 0,
         last_user: None,
+        has_tools: false,
         refused: None,
     };
     let mut de = sonic_rs::Deserializer::from_str(document);
@@ -379,7 +411,11 @@ fn read(
             return Err(reason);
         }
     }
-    parsed.map(|()| scan.last_user).map_err(|_| UNSUPPORTED)
+    parsed.map_err(|_| UNSUPPORTED)?;
+    if scan.has_tools {
+        return Err(TOOLS_PRESENT);
+    }
+    Ok(scan.last_user)
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -426,10 +462,10 @@ pub(crate) fn string<E>(s: &str, put: &mut impl FnMut(&[u8]) -> Result<(), E>) -
 /// the hook abstains without asking the classifier.
 pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch, &'static str> {
     let view = View::read(view)?;
-    if view.tool_count != 0 {
-        return Err("unsupported_tool_projection");
+    if view.tool_count.unwrap_or(0) != 0 || view.has_tools.unwrap_or(0) != 0 {
+        return Err(TOOLS_PRESENT);
     }
-    if !view.text_complete {
+    if view.text_complete != Some(1) {
         return Err("incomplete_text_projection");
     }
     let document = view.content.ok_or("prompt_not_granted")?;
@@ -519,14 +555,29 @@ fn authorised<'v>(view: &'v [u8], tier: &'v Tier) -> impl Iterator<Item = Result
         let Ok((candidate, nested)) = rec.pod_tail::<CandidateRec>() else {
             return Some(Err(()));
         };
-        let member = Records::new(nested)
-            .filter_map(Result::ok)
-            .find(|r| r.tag == tag::C_MEMBER)
-            .and_then(|r| r.text().ok());
-        member
-            .is_some_and(|m| tier.candidates.iter().any(|c| c == m))
+        let Ok(member) = candidate_member(nested) else {
+            return Some(Err(()));
+        };
+        tier.candidates
+            .iter()
+            .any(|c| c == member)
             .then_some(Ok(candidate.index))
     })
+}
+
+/// The single member name of a well-framed candidate.
+fn candidate_member(nested: &[u8]) -> Result<&str, ()> {
+    let mut member = None;
+    for record in Records::new(nested) {
+        let record = record.map_err(|_| ())?;
+        if record.tag == tag::C_MEMBER {
+            if member.is_some() {
+                return Err(());
+            }
+            member = Some(record.text().map_err(|_| ())?);
+        }
+    }
+    member.ok_or(())
 }
 
 /// The answer for the chosen `tier`, written into `w`: VERDICT (PRIORITIZE), then ORDER, the u32 LE indices of
