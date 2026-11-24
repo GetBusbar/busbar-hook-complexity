@@ -96,7 +96,7 @@ impl Config {
     }
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
-            return Err("classifier_model must be a configured target binding name".into());
+            return Err("classifier_model must be 1 to 256 UTF-8 bytes long".into());
         }
         if !self.min_confidence.is_finite()
             || self.min_confidence < 0.0
@@ -130,9 +130,11 @@ impl Config {
     }
 }
 
-/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
-/// would echo the operator's bag, and a refusal is one line.
+/// Keep syntax diagnostics on one line and redact deserialization errors that can contain settings data.
 fn words(e: &sonic_rs::Error) -> String {
+    if e.is_unmatched_type() {
+        return "invalid field, type, or value".into();
+    }
     let text = e.to_string();
     if e.line() == 0 {
         return text;
