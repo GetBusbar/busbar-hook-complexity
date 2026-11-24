@@ -591,13 +591,17 @@ fn candidate_member(nested: &[u8]) -> Result<&str, ()> {
 
 /// Ensure there is at least one candidate the hook could prioritize before asking the classifier.
 pub(crate) fn check_candidates(view: &[u8], cfg: &Config) -> Result<(), &'static str> {
-    check_members(view, |member| {
+    check_members(view, "no_candidates_match_any_tier", |member| {
         cfg.tiers.iter().any(|tier| tier.names_member(member))
     })
 }
 
 /// Look for a match, and validate every candidate even after finding one.
-fn check_members(view: &[u8], names_member: impl Fn(&str) -> bool) -> Result<(), &'static str> {
+fn check_members(
+    view: &[u8],
+    no_match: &'static str,
+    names_member: impl Fn(&str) -> bool,
+) -> Result<(), &'static str> {
     let mut any = false;
     for candidate in candidates(view) {
         let (_, member) = candidate.map_err(|()| "view_malformed")?;
@@ -606,7 +610,7 @@ fn check_members(view: &[u8], names_member: impl Fn(&str) -> bool) -> Result<(),
     if any {
         Ok(())
     } else {
-        Err("no_authorized_candidates")
+        Err(no_match)
     }
 }
 
@@ -615,7 +619,9 @@ fn check_members(view: &[u8], names_member: impl Fn(&str) -> bool) -> Result<(),
 /// a tier that authorises none is an abstain. The view is read twice (checked, then written) and none of it is
 /// kept.
 pub(crate) fn prefer(mut w: Reply, view: &[u8], tier: &Tier) -> Result<Answer, Full> {
-    if let Err(reason) = check_members(view, |member| tier.names_member(member)) {
+    if let Err(reason) = check_members(view, "no_authorized_candidates", |member| {
+        tier.names_member(member)
+    }) {
         return abstain(w, reason);
     }
     w.put_pod(

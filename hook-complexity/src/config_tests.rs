@@ -24,9 +24,27 @@ fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
         with(r#""previous_messages":33"#),
         with(r#""max_input_bytes":65537"#),
         with(r#""max_input_bytes":255"#),
-        GOOD.replace(r#""label":"hard""#, r#""label":"easy""#),
     ] {
         assert!(refused(&bad), "{bad}");
+    }
+    for (bad, expected) in [
+        (
+            GOOD.replace(r#""label":"hard""#, r#""label":"easy""#),
+            "tiers[1].label must be distinct across tiers",
+        ),
+        (
+            GOOD.replace(r#""description":"simple""#, r#""description":"""#),
+            "tiers[0].description must be 1 to 4096 UTF-8 bytes long",
+        ),
+        (
+            GOOD.replace(r#""candidates":["small"]"#, r#""candidates":["small",""]"#),
+            "tiers[0].candidates[1] must be 1 to 256 UTF-8 bytes long",
+        ),
+    ] {
+        let Err(reason) = Config::parse(bad.as_bytes()) else {
+            panic!("invalid tier settings must be refused");
+        };
+        assert_eq!(reason, expected);
     }
     assert!(matches!(
         Config::parse(GOOD.as_bytes()).unwrap().0.missing_confidence,
@@ -77,15 +95,15 @@ fn the_input_bound_reserves_room_for_the_smallest_request() {
     let Err(reason) = Config::parse(settings(EXACT - 1).as_bytes()) else {
         panic!("settings that leave 39 bytes for messages must be refused");
     };
-    assert_eq!(reason, "tier configuration exceeds input byte limit");
+    assert_eq!(
+        reason,
+        "max_input_bytes must fit the fixed request metadata and a minimum message budget of 40 bytes"
+    );
 }
 
 #[test]
 fn settings_this_plugin_does_not_know_are_refused_not_ignored() {
     assert!(refused(&with(r#""a_newer_setting":true"#)));
-    assert!(refused(
-        &GOOD.replace(r#""description":"simple""#, r#""description":"""#)
-    ));
 }
 
 #[test]

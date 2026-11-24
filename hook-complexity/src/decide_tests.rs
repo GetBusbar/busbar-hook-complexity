@@ -130,7 +130,7 @@ fn the_child_is_unneeded_without_any_candidate_named_by_a_tier() {
     for members in [&[][..], &[(0, "medium"), (1, "other")][..]] {
         let bytes = view(0, true, Some(&document), members);
         let (answer, polls) = run(&child, bytes.as_slice());
-        assert_eq!(answer.abstained, Some("no_authorized_candidates"));
+        assert_eq!(answer.abstained, Some("no_candidates_match_any_tier"));
         assert_eq!(order_of(&answer), None);
         assert_eq!(polls, 1);
     }

@@ -70,9 +70,11 @@ impl Config {
         let mut cfg: Self = sonic_rs::from_slice(settings)
             .map_err(|e| format!("complexity settings: {}", words(&e)))?;
         cfg.validate()?;
-        let tail = cfg
-            .tail()
-            .map_err(|_| "tier configuration exceeds input byte limit")?;
+        let tail = cfg.tail().map_err(|_| {
+            format!(
+                "max_input_bytes must fit the fixed request metadata and a minimum message budget of {MIN_MESSAGES_BYTES} bytes"
+            )
+        })?;
         for tier in &mut cfg.tiers {
             tier.candidates.sort();
         }
@@ -140,19 +142,49 @@ impl Config {
             return Err("configure 2..32 tiers".into());
         }
         let mut labels = BTreeSet::new();
-        for t in &self.tiers {
-            if t.label.is_empty()
-                || t.label.len() > 128
-                || !labels.insert(&t.label)
-                || t.description.is_empty()
-                || t.description.len() > 4096
-                || t.examples.len() > 16
-                || t.examples.iter().any(|e| e.len() > 4096)
-                || t.candidates.is_empty()
-                || t.candidates.len() > 128
-                || t.candidates.iter().any(|c| c.is_empty() || c.len() > 256)
+        for (index, tier) in self.tiers.iter().enumerate() {
+            if !(1..=128).contains(&tier.label.len()) {
+                return Err(format!(
+                    "tiers[{index}].label must be 1 to 128 UTF-8 bytes long"
+                ));
+            }
+            if !labels.insert(&tier.label) {
+                return Err(format!(
+                    "tiers[{index}].label must be distinct across tiers"
+                ));
+            }
+            if !(1..=4_096).contains(&tier.description.len()) {
+                return Err(format!(
+                    "tiers[{index}].description must be 1 to 4096 UTF-8 bytes long"
+                ));
+            }
+            if tier.examples.len() > 16 {
+                return Err(format!(
+                    "tiers[{index}].examples must contain at most 16 items"
+                ));
+            }
+            if let Some(item) = tier
+                .examples
+                .iter()
+                .position(|example| example.len() > 4_096)
             {
-                return Err("invalid tier definition or candidate selector".into());
+                return Err(format!(
+                    "tiers[{index}].examples[{item}] must be at most 4096 UTF-8 bytes long"
+                ));
+            }
+            if !(1..=128).contains(&tier.candidates.len()) {
+                return Err(format!(
+                    "tiers[{index}].candidates must contain 1 to 128 items"
+                ));
+            }
+            if let Some(item) = tier
+                .candidates
+                .iter()
+                .position(|candidate| !(1..=256).contains(&candidate.len()))
+            {
+                return Err(format!(
+                    "tiers[{index}].candidates[{item}] must be 1 to 256 UTF-8 bytes long"
+                ));
             }
         }
         Ok(())
