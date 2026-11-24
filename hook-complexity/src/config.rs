@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::routing::string;
+use crate::routing::{string, MIN_MESSAGES_BYTES};
+use busbar_plugin_abi::records::Full;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 #[derive(Deserialize)]
@@ -57,42 +58,55 @@ impl Config {
         let cfg: Self = sonic_rs::from_slice(settings)
             .map_err(|e| format!("complexity settings: {}", words(&e)))?;
         cfg.validate()?;
-        // The tiers go into every bounded child request: the fixed part alone must fit the bound.
-        let tail = cfg.tail();
-        if tail.len() > cfg.max_input_bytes {
-            return Err("tier configuration exceeds input byte limit".into());
-        }
+        let tail = cfg
+            .tail()
+            .map_err(|_| "tier configuration exceeds input byte limit")?;
         Ok((cfg, tail))
     }
     /// The serialised part of every request that these settings fix: the classifier model, the tiers and the
     /// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once
     /// per instance (settings are immutable), so a request encodes only its messages.
-    pub fn tail(&self) -> Vec<u8> {
+    pub fn tail(&self) -> Result<Vec<u8>, Full> {
+        let limit = self
+            .max_input_bytes
+            .checked_sub(MIN_MESSAGES_BYTES)
+            .ok_or(Full)?;
         let mut out = Vec::new();
-        let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
-        put(br#","model":"#);
-        string(&self.classifier_model, &mut put);
-        put(br#","tiers":["#);
+        let mut put = |bytes: &[u8]| {
+            let end = out.len().checked_add(bytes.len()).ok_or(Full)?;
+            if end > limit {
+                return Err(Full);
+            }
+            if end > out.capacity() {
+                let capacity = out.capacity().saturating_mul(2).max(end).min(limit);
+                out.reserve_exact(capacity - out.len());
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        };
+        put(br#","model":"#)?;
+        string(&self.classifier_model, &mut put)?;
+        put(br#","tiers":["#)?;
         for (at, tier) in self.tiers.iter().enumerate() {
             if at > 0 {
-                put(b",");
+                put(b",")?;
             }
-            put(br#"{"description":"#);
-            string(&tier.description, &mut put);
-            put(br#","examples":["#);
+            put(br#"{"description":"#)?;
+            string(&tier.description, &mut put)?;
+            put(br#","examples":["#)?;
             for (n, example) in tier.examples.iter().enumerate() {
                 if n > 0 {
-                    put(b",");
+                    put(b",")?;
                 }
-                string(example, &mut put);
+                string(example, &mut put)?;
             }
-            put(br#"],"label":"#);
-            string(&tier.label, &mut put);
-            put(b"}");
+            put(br#"],"label":"#)?;
+            string(&tier.label, &mut put)?;
+            put(b"}")?;
         }
-        put(br#"],"version":1}"#);
+        put(br#"],"version":1}"#)?;
         out.shrink_to_fit();
-        out
+        Ok(out)
     }
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
