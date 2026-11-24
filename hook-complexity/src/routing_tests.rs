@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::config::{Config, MissingConfidence};
+use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
 use crate::fixture::{conversation, order_of, standard, view, SETTINGS};
 use crate::routing::{
     abstain, classify, prefer, request, Answer, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT,
@@ -23,6 +23,12 @@ fn answer(confidence: &str) -> Vec<u8> {
         r#"{{"version":1,"label":"easy","confidence":{confidence},"source":"jev","schema":"jev-choice-v1"}}"#
     )
     .into_bytes()
+}
+
+fn choice_with_probabilities(probabilities: &str) -> String {
+    format!(
+        r#"{{"version":1,"label":"easy","probabilities":{probabilities},"source":"jev","schema":"jev-choice-v1"}}"#
+    )
 }
 
 #[test]
@@ -49,18 +55,33 @@ fn classification_confidence_threshold_is_inclusive_and_missing_abstains() {
 fn classification_malformed_probability_schema_never_becomes_confidence() {
     let mut cfg = cfg();
     cfg.missing_confidence = MissingConfidence::Accept;
-    for (probabilities, accepted) in [
-        (r#"{"easy":0.9,"hard":0.1}"#, true),
-        (r#"{"easy":0.9}"#, false),
-        (r#"{"easy":0.9,"hard":0.9}"#, false),
-        (r#"{"easy":0.1,"hard":0.9}"#, false),
+    for (probabilities, expected) in [
+        ("null", Ok("easy")),
+        (r#"{"easy":0.9,"hard":0.1}"#, Ok("easy")),
+        (r#"{"easy":0.5,"hard":0.5}"#, Ok("easy")),
+        (r#"{"\u0065asy":0.9,"hard":0.1}"#, Ok("easy")),
+        (r#"{"easy":0.9}"#, Err("invalid_probability_schema")),
+        (
+            r#"{"easy":0.9,"hard":0.9}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.1,"hard":0.9}"#,
+            Err("choice_contradicts_probabilities"),
+        ),
+        (
+            r#"{"easy":0.9,"\u0065asy":0.9,"hard":0.1}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"easy":0.9,"easy":0.9,"hard":"0.1"}"#,
+            Err("malformed_result"),
+        ),
     ] {
-        let bytes = format!(
-            r#"{{"version":1,"label":"easy","probabilities":{probabilities},"source":"jev","schema":"jev-choice-v1"}}"#
-        );
+        let answer = choice_with_probabilities(probabilities);
         assert_eq!(
-            classify(bytes.as_bytes(), &cfg).is_ok(),
-            accepted,
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected,
             "{probabilities}"
         );
     }
@@ -70,6 +91,39 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
     let escaped =
         br#"{"version":1,"label":"\u0065asy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#;
     assert_eq!(classify(escaped, &cfg).map(|tier| &*tier.label), Ok("easy"));
+    assert_eq!(
+        classify(&answer("1"), &cfg).map(|tier| tier.label.as_str()),
+        Ok("easy")
+    );
+}
+
+#[test]
+fn classification_bounds_probability_entries_and_checks_surplus_values() {
+    let mut cfg = cfg();
+    cfg.missing_confidence = MissingConfidence::Accept;
+    let mut entries = String::from(r#""easy":1,"hard":0"#);
+    for index in cfg.tiers.len()..MAX_TIERS {
+        let label = format!("tier-{index}");
+        entries.push_str(&format!(r#","{label}":0"#));
+        cfg.tiers.push(Tier {
+            label,
+            description: "Another tier".into(),
+            examples: Vec::new(),
+            candidates: vec!["small".into()],
+        });
+    }
+
+    for (surplus, expected) in [
+        ("", Ok("easy")),
+        (r#","extra":0"#, Err("invalid_probability_schema")),
+        (r#","extra":0,"other":false"#, Err("malformed_result")),
+    ] {
+        let answer = choice_with_probabilities(&format!("{{{entries}{surplus}}}"));
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
+            expected
+        );
+    }
 }
 
 #[test]

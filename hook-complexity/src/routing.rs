@@ -4,7 +4,7 @@
 //! The pure half of the hook: the child request built from the view, the classifier's answer judged against
 //! the settings, and the answer records written (IF §8.4). Nothing here touches the host.
 
-use crate::config::{Config, MissingConfidence, Tier};
+use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
 use busbar_plugin_abi::hook::{
     tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
 };
@@ -14,7 +14,7 @@ use busbar_plugin_abi::records::{
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -31,11 +31,51 @@ struct Classification<'a> {
     #[serde(borrow)]
     label: Cow<'a, str>,
     confidence: Option<f64>,
-    probabilities: Option<BTreeMap<String, f64>>,
+    probabilities: Option<Probabilities>,
     #[serde(borrow)]
     source: Cow<'a, str>,
     #[serde(borrow)]
     schema: Cow<'a, str>,
+}
+
+struct Probabilities {
+    values: BTreeMap<String, f64>,
+    invalid: bool,
+}
+
+impl<'de> Deserialize<'de> for Probabilities {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Distribution;
+
+        impl<'de> Visitor<'de> for Distribution {
+            type Value = Probabilities;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map from tier labels to probabilities")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Probabilities, A::Error> {
+                let mut values = BTreeMap::new();
+                let mut invalid = false;
+                // Keep decoding numeric values so a malformed result still takes precedence.
+                while let Some((label, probability)) = map.next_entry::<String, f64>()? {
+                    if values.len() == MAX_TIERS {
+                        invalid = true;
+                        continue;
+                    }
+                    match values.entry(label) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(probability);
+                        }
+                        Entry::Occupied(_) => invalid = true,
+                    }
+                }
+                Ok(Probabilities { values, invalid })
+            }
+        }
+
+        d.deserialize_map(Distribution)
+    }
 }
 
 /// The content document type this hook reads: the hook view's CONTENT is read only when the view states this
@@ -412,8 +452,13 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         .iter()
         .find(|t| t.label == value.label)
         .ok_or("unknown_tier")?;
-    if let Some(probabilities) = value.probabilities {
-        if probabilities.len() != cfg.tiers.len()
+    if let Some(Probabilities {
+        values: probabilities,
+        invalid,
+    }) = value.probabilities
+    {
+        if invalid
+            || probabilities.len() != cfg.tiers.len()
             || cfg
                 .tiers
                 .iter()
