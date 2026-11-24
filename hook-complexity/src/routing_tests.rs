@@ -10,11 +10,11 @@ use busbar_plugin_abi::hook::{tag, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
-    Config::parse(SETTINGS.as_bytes()).unwrap().0
+    Config::parse(SETTINGS.as_bytes()).unwrap()
 }
 
 fn payload(view: &[u8], cfg: &Config) -> Result<Vec<u8>, &'static str> {
-    request(view, cfg, &cfg.tail()).map(|request| request.as_bytes().to_vec())
+    request(view, cfg).map(|request| request.as_bytes().to_vec())
 }
 
 fn answer(confidence: &str) -> Vec<u8> {
@@ -50,6 +50,7 @@ fn classification_malformed_probability_schema_never_becomes_confidence() {
     cfg.missing_confidence = MissingConfidence::Accept;
     for (probabilities, accepted) in [
         (r#"{"easy":0.9,"hard":0.1}"#, true),
+        (r#"{"e\u0061sy":0.9,"hard":0.1}"#, true),
         (r#"{"easy":0.9}"#, false),
         (r#"{"easy":0.9,"hard":0.9}"#, false),
         (r#"{"easy":0.1,"hard":0.9}"#, false),

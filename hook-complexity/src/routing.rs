@@ -13,7 +13,7 @@ use busbar_plugin_abi::records::{
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -24,6 +24,17 @@ pub(crate) struct Answer {
     pub abstained: Option<&'static str>,
 }
 
+/// Borrow an unescaped tier name from the child answer. Escaped keys own their decoded text.
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+struct ProbabilityLabel<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl Borrow<str> for ProbabilityLabel<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Classification<'a> {
@@ -31,7 +42,8 @@ struct Classification<'a> {
     #[serde(borrow)]
     label: Cow<'a, str>,
     confidence: Option<f64>,
-    probabilities: Option<BTreeMap<String, f64>>,
+    #[serde(borrow)]
+    probabilities: Option<BTreeMap<ProbabilityLabel<'a>, f64>>,
     #[serde(borrow)]
     source: Cow<'a, str>,
     #[serde(borrow)]
@@ -366,10 +378,10 @@ pub(crate) fn string(s: &str, put: &mut impl FnMut(&[u8])) {
     put(b"\"");
 }
 
-/// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
+/// The child request for `view`: its selected messages, then the settings' fixed tail, in one block that never
 /// holds more than `max_input_bytes` and is wiped when the caller finishes or drops it. An `Err` is the reason
 /// the hook abstains without asking the classifier.
-pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch, &'static str> {
+pub(crate) fn request(view: &[u8], cfg: &Config) -> Result<Scratch, &'static str> {
     let view = View::read(view)?;
     if view.tool_count != 0 {
         return Err("unsupported_tool_projection");
@@ -384,7 +396,7 @@ pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch,
     let document = std::str::from_utf8(document).map_err(|_| UNSUPPORTED)?;
     let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
     // The window's encoding is never longer than the document it is read from, so this block does not grow.
-    let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
+    let room = (document.len() + cfg.tail.len()).min(cfg.max_input_bytes);
     let mut out = Reply::with_capacity(room)
         .into_scratch(cfg.max_input_bytes)
         .map_err(|_| TOO_LARGE)?;
@@ -392,7 +404,7 @@ pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch,
     let first = last.saturating_sub(cfg.previous_messages);
     read(document, Some(&mut out), first..=last)?;
     out.put(b"]").map_err(|_| TOO_LARGE)?;
-    out.put(tail).map_err(|_| TOO_LARGE)?;
+    out.put(&cfg.tail).map_err(|_| TOO_LARGE)?;
     Ok(out)
 }
 
@@ -417,7 +429,7 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
             || cfg
                 .tiers
                 .iter()
-                .any(|t| !probabilities.contains_key(&t.label))
+                .any(|t| !probabilities.contains_key(t.label.as_str()))
             || probabilities
                 .values()
                 .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
@@ -425,10 +437,8 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         {
             return Err("invalid_probability_schema");
         }
-        if probabilities
-            .values()
-            .any(|p| *p > probabilities[&*value.label])
-        {
+        let chosen = probabilities[&*value.label];
+        if probabilities.values().any(|p| *p > chosen) {
             return Err("choice_contradicts_probabilities");
         }
     }
@@ -460,7 +470,7 @@ fn authorised<'v>(view: &'v [u8], tier: &'v Tier) -> impl Iterator<Item = Result
             .find(|r| r.tag == tag::C_MEMBER)
             .and_then(|r| r.text().ok());
         member
-            .is_some_and(|m| tier.candidates.iter().any(|c| c == m))
+            .is_some_and(|m| tier.authorises(m))
             .then_some(Ok(candidate.index))
     })
 }

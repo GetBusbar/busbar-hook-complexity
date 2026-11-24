@@ -77,10 +77,9 @@ fn no_opinion(reason: &'static str) -> Result<Answer, Full> {
 pub(crate) async fn decide<C: Child, V: ViewBytes>(
     child: &C,
     cfg: &Config,
-    tail: &[u8],
     view: V,
 ) -> Result<Answer, Full> {
-    let request = match view.with(|bytes| routing::request(bytes, cfg, tail)) {
+    let request = match view.with(|bytes| routing::request(bytes, cfg)) {
         Ok(request) => request,
         Err(reason) => return no_opinion(reason),
     };
@@ -95,7 +94,6 @@ pub(crate) async fn decide<C: Child, V: ViewBytes>(
 /// The hook instance: immutable settings and the child request's fixed tail, serialised once at open.
 pub struct Complexity {
     config: Config,
-    tail: Vec<u8>,
 }
 
 impl Complexity {
@@ -103,7 +101,7 @@ impl Complexity {
     /// the one parse `check` and `open` share.
     fn load(settings: &[u8]) -> Result<Self, Fail> {
         match Config::parse(settings) {
-            Ok((config, tail)) => Ok(Complexity { config, tail }),
+            Ok(config) => Ok(Complexity { config }),
             Err(e) => Err(Fail::refused_because(refused::R_CONFIG, e)),
         }
     }
@@ -112,7 +110,7 @@ impl Complexity {
 impl Hook for Complexity {
     async fn on_io(&self, h: &'static Host, point: u32, view: ChainBytes) -> Result<Reply, Fail> {
         let answer = match point {
-            hook::POINT_ROUTE => decide(&HostChild(h), &self.config, &self.tail, view).await,
+            hook::POINT_ROUTE => decide(&HostChild(h), &self.config, view).await,
             _ => no_opinion("point_not_served"),
         }?;
         if let Some(reason) = answer.abstained {
