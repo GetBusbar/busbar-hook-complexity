@@ -74,7 +74,7 @@ impl Config {
             .tail()
             .map_err(|_| "tier configuration exceeds input byte limit")?;
         for tier in &mut cfg.tiers {
-            tier.candidates.sort_unstable();
+            tier.candidates.sort();
         }
         Ok((cfg, tail))
     }
