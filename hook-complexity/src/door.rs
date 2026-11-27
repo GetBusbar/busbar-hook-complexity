@@ -146,7 +146,7 @@ impl Open for Complexity {
         let mut points = [0u8; 8];
         points[..4].copy_from_slice(&(1u32 << hook::POINT_ROUTE).to_le_bytes());
         d.methods(hook::M_ON_IO)
-            .facts(hook::FB_WANTS_PROMPT)
+            .facts(hook::FB_WANTS_CONTENT)
             .schema(SCHEMA)
             .item(hook::tag::D_POINTS, &points)
             .item_text(hook::tag::D_WORD, ALIAS);
