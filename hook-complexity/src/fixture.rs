@@ -55,8 +55,6 @@ pub(crate) fn view(
         let rec = CandidateRec {
             index: *index,
             flags: 0,
-            context_max: 0,
-            cost_per_mtok_micros: 0,
             latency_ms: 0,
             budget_remaining_micros: 0,
             error_rate_ppm: 0,
