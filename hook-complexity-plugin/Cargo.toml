@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-hook-complexity-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:hook plugin cdylib: the complexity hook, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
+
+[lib]
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what the unit tests link (a cdylib-only package builds a trivial test harness and never produces the
+# library). The conformance runner admits the cdylib the release image step produces.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN IMAGE: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; the release image step turns it on for this package only.
+dropped-in = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports. A busbar build that LINKS the hook names
+# the logic crate, which exports no symbol.
+busbar-hook-complexity = { path = "../hook-complexity" }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-hook-complexity = { path = "../hook-complexity", features = ["golden"] }
