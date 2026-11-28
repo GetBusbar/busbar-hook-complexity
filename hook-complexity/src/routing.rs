@@ -135,10 +135,8 @@ impl<'a> View<'a> {
                         return Err("view_malformed");
                     }
                 }
-                tag::CONTENT => {
-                    if *view.content.get_or_insert(rec.body) != rec.body {
-                        return Err("view_malformed");
-                    }
+                tag::CONTENT if *view.content.get_or_insert(rec.body) != rec.body => {
+                    return Err("view_malformed");
                 }
                 _ => {}
             }
