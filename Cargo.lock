@@ -38,12 +38,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "busbar-ffi"
+version = "1.6.0-rc.2"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=a973195b2806d73cb841f052a949fa036f7315b9#a973195b2806d73cb841f052a949fa036f7315b9"
+dependencies = [
+ "loom",
+ "zerocopy",
+]
+
+[[package]]
 name = "busbar-hook-complexity"
 version = "1.6.0"
 dependencies = [
  "busbar-plugin-sdk",
  "serde",
- "sonic-rs",
 ]
 
 [[package]]
@@ -57,9 +65,9 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=9407440ff0ebce8233c64241cf0f4b31c4c52f67#9407440ff0ebce8233c64241cf0f4b31c4c52f67"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=a973195b2806d73cb841f052a949fa036f7315b9#a973195b2806d73cb841f052a949fa036f7315b9"
 dependencies = [
- "loom",
+ "busbar-ffi",
  "memchr",
  "serde",
  "serde_path_to_error",
