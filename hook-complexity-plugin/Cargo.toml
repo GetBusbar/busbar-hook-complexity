@@ -28,8 +28,4 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports. A busbar build that LINKS the hook names
 # the logic crate, which exports no symbol.
 busbar-hook-complexity = { path = "../hook-complexity" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-# The suites, and the R131 scan, over this plugin: the one busbar test dependency (IF §15 rule 1b).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-sdk = { workspace = true }

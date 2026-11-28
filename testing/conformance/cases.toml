@@ -1,0 +1,25 @@
+format = "busbar.conformance.cases/1"
+kind = "hook"
+
+[image]
+former_names = ["complexity"]
+
+[describe]
+name = "busbar-hook-complexity"
+
+# Former tests/suites.rs `the_hook_suite_holds`.
+[[hook]]
+name = "the hook suite holds"
+settings = '{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+
+# The settings shape has not changed since 1.x, so the one shape is the canonical one: `open` returns no CONFIG
+# and no core fragment.
+[[migrate]]
+name = "open is its own migration"
+bag = '{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "a settings shape it does not know is refused"
+bag = '{"classifier_model":"classifier","a_newer_setting":true,"tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+expect = { refused = "R_CONFIG" }

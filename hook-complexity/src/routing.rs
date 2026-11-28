@@ -5,10 +5,10 @@
 //! the settings, and the answer records written (IF §8.4). Nothing here touches the host.
 
 use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
-use busbar_plugin_abi::hook::{
+use busbar_plugin_sdk::hook::{
     tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
 };
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::records::{
     tag as generic, FactTextRec, Full, Records, Reply, Scratch, Writer,
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};

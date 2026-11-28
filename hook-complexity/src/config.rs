@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::routing::{string, MIN_MESSAGES_BYTES};
-use busbar_plugin_abi::records::Full;
+use busbar_plugin_sdk::records::Full;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 

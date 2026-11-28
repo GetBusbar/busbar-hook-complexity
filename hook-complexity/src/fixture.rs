@@ -5,8 +5,8 @@
 
 use crate::door::ViewBytes;
 use crate::routing::{Answer, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE};
-use busbar_plugin_abi::hook::{tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_PRIORITIZE};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::hook::{tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_PRIORITIZE};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 
 /// A test's view is plain bytes; production reads a `ChainBytes`.
 impl ViewBytes for &[u8] {

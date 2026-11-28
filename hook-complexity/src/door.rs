@@ -7,15 +7,15 @@
 use crate::config::Config;
 use crate::routing::{self, Answer};
 use crate::ALIAS;
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::hook;
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{ChildAnswer, NeedErr};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Full, Reply};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::Hook;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::hook;
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::need::{ChildAnswer, NeedErr};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{Full, Reply};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::Hook;
 use std::future::Future;
 
 /// The settings schema core validates the config against before `open`.
@@ -153,4 +153,4 @@ impl Open for Complexity {
     }
 }
 
-busbar_plugin_abi::plugin!(Hook, Complexity, former_names: "complexity");
+busbar_plugin_sdk::plugin!(Hook, Complexity, former_names: "complexity");

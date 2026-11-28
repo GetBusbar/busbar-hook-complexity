@@ -87,4 +87,4 @@ The JSON body requires `version` equal to `1`, a configured tier `label`, and on
 
 ## Packaging
 
-The `hook-complexity` rlib and `hook-complexity-plugin` cdylib share one plugin header (`PLUGIN`). CI builds the dropped-in image with the `dropped-in` feature on the plugin crate, in release. The runtime Busbar dependency is only `busbar-plugin-abi`; tests use `busbar-plugin-test` (the hook and migrate suites, and the R131 scan). The routing tests use scripted CHILD responses.
+The `hook-complexity` rlib and `hook-complexity-plugin` cdylib share one plugin header (`PLUGIN`). CI builds the dropped-in image with the `dropped-in` feature on the plugin crate, in release. The only Busbar dependency is `busbar-plugin-sdk`; the hook and migrate conformance cases are data in `testing/conformance/cases.toml`, run in CI by `busbar-plugin-conformance` against the built image. The routing tests use scripted CHILD responses.
