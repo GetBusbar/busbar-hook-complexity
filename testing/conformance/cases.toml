@@ -6,6 +6,7 @@ former_names = ["complexity"]
 
 [describe]
 name = "busbar-hook-complexity"
+schema = true
 
 # Former tests/suites.rs `the_hook_suite_holds`.
 [[hook]]
@@ -23,3 +24,30 @@ expect = { settled = {} }
 name = "a settings shape it does not know is refused"
 bag = '{"classifier_model":"classifier","a_newer_setting":true,"tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
 expect = { refused = "R_CONFIG" }
+
+[[open]]
+name = "two tiers open"
+settings = { classifier_model = "classifier", tiers = [
+  { label = "easy", description = "simple", candidates = ["small"] },
+  { label = "hard", description = "complex", candidates = ["large"] },
+] }
+expect = "ok"
+
+
+[[open]]
+name = "a setting it does not know is refused"
+settings = { classifier_model = "classifier", a_newer_setting = true, tiers = [
+  { label = "easy", description = "simple", candidates = ["small"] },
+  { label = "hard", description = "complex", candidates = ["large"] },
+] }
+expect = "config"
+code = "R_CONFIG"
+text = "unknown field"
+
+
+[[open]]
+name = "a malformed bag is refused"
+settings = "{ not json"
+expect = "config"
+code = "R_CONFIG"
+

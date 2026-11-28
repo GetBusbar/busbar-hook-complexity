@@ -8,6 +8,7 @@ use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
 use busbar_plugin_sdk::hook::{
     tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
 };
+use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::records::{
     tag as generic, FactTextRec, Full, Records, Reply, Scratch, Writer,
 };
@@ -409,7 +410,7 @@ fn read(
         has_tools: false,
         refused: None,
     };
-    let mut de = sonic_rs::Deserializer::from_str(document);
+    let mut de = json::Deserializer::from_str(document);
     let parsed = scan
         .at(At::Document)
         .deserialize(&mut de)
@@ -502,7 +503,7 @@ pub(crate) fn request(view: &[u8], cfg: &Config, tail: &[u8]) -> Result<Scratch,
 
 /// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
 pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
-    let value: Classification<'_> = sonic_rs::from_slice(bytes).map_err(|_| "malformed_result")?;
+    let value: Classification<'_> = json::parse(bytes).map_err(|_| "malformed_result")?;
     if value.version != 1
         || !matches!(
             (&*value.source, &*value.schema),

@@ -107,18 +107,35 @@ fn settings_this_plugin_does_not_know_are_refused_not_ignored() {
 }
 
 #[test]
-fn settings_data_errors_keep_supplied_names_and_values_out_of_diagnostics() {
+fn settings_data_errors_keep_supplied_values_out_of_diagnostics() {
     let sentinel = "sample-setting-text";
     for field in [
         format!(r#""previous_messages":"{sentinel}""#),
         format!(r#""missing_confidence":"{sentinel}""#),
-        format!(r#""{sentinel}":true"#),
     ] {
         let Err(text) = Config::parse(with(&field).as_bytes()) else {
             panic!("invalid settings field must be refused");
         };
-        assert_eq!(text, "complexity settings: invalid field, type, or value");
+        assert_eq!(
+            text,
+            "complexity settings: JSON value does not match the expected type"
+        );
     }
+}
+
+/// An unknown key is named in the refusal (the sdk's one JSON reader names it, with its path); its value is not.
+#[test]
+fn an_unknown_setting_is_named_and_its_value_is_not() {
+    let Err(text) = Config::parse(with(r#""sample-setting-key":"sample-setting-text""#).as_bytes())
+    else {
+        panic!("an unknown settings key must be refused");
+    };
+    assert!(text.starts_with("complexity settings: "), "{text:?}");
+    assert!(
+        text.contains("unknown field `sample-setting-key`"),
+        "{text:?}"
+    );
+    assert!(!text.contains("sample-setting-text"), "{text:?}");
 }
 
 /// A malformed bag is refused in the parser's words on one line: no ` at line L column C` and no fragment of
