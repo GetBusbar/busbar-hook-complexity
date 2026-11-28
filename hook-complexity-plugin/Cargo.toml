@@ -10,8 +10,8 @@ description = "First-party signed kind:hook plugin cdylib: the complexity hook, 
 
 [lib]
 # cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
-# rlib: what the test runner links (a cdylib-only package builds a trivial test harness and never produces the
-# library). The suites admit the cdylib `BUSBAR_PLUGIN_CDYLIB` names, produced by the release image step.
+# rlib: what the unit tests link (a cdylib-only package builds a trivial test harness and never produces the
+# library). The conformance runner admits the cdylib the release image step produces.
 crate-type = ["cdylib", "rlib"]
 
 [features]

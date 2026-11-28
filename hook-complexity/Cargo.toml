@@ -19,9 +19,8 @@ crate-type = ["rlib"]
 # own socket, dials, binds or does TLS: a connection is a declared Need the kernel serves through the
 # connector (this plugin declares none).
 [dependencies]
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
 serde = { workspace = true }
-sonic-rs = { workspace = true }
 
 [lints]
 workspace = true

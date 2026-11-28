@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::routing::{string, MIN_MESSAGES_BYTES};
+use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::records::Full;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -67,8 +68,8 @@ impl Config {
     /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
     /// nothing older to convert and an unknown key is refused, not ignored.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
-        let mut cfg: Self = sonic_rs::from_slice(settings)
-            .map_err(|e| format!("complexity settings: {}", words(&e)))?;
+        let mut cfg: Self =
+            json::parse(settings).map_err(|e| format!("complexity settings: {}", e.message()))?;
         cfg.validate()?;
         let tail = cfg.tail().map_err(|_| {
             format!(
@@ -192,23 +193,4 @@ impl Config {
         }
         Ok(())
     }
-}
-
-/// Keep syntax diagnostics on one line and redact deserialization errors that can contain settings data.
-fn words(e: &sonic_rs::Error) -> String {
-    if e.is_unmatched_type() {
-        return "invalid field, type, or value".into();
-    }
-    let text = e.to_string();
-    if e.line() == 0 {
-        return text;
-    }
-    let position = format!(" at line {} column {}", e.line(), e.column());
-    text.match_indices(&position)
-        .map(|(at, _)| at)
-        .find(|&at| {
-            let rest = &text[at + position.len()..];
-            rest.is_empty() || rest.starts_with("\n\n\t")
-        })
-        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
