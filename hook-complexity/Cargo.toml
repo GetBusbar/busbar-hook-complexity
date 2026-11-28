@@ -14,12 +14,12 @@ description = "Bounded confidence-based candidate preference over a host-authori
 # crate exports none.
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi and nothing else; third-party crates come
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party crates come
 # from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. No plugin opens its
 # own socket, dials, binds or does TLS: a connection is a declared Need the kernel serves through the
 # connector (this plugin declares none).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 

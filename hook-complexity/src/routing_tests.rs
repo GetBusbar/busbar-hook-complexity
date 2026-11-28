@@ -7,10 +7,10 @@ use crate::routing::{
     abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
     FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
 };
-use busbar_plugin_abi::hook::{
+use busbar_plugin_sdk::hook::{
     tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
 };
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 
 fn cfg() -> Config {
     Config::parse(SETTINGS.as_bytes()).unwrap().0
