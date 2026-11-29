@@ -33,7 +33,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=eac7fccaec9778bb7dc68c6d50a591d6b0094e49#eac7fccaec9778bb7dc68c6d50a591d6b0094e49"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=c4db7088d946e801a9175fa872e5bae837c8ceb2#c4db7088d946e801a9175fa872e5bae837c8ceb2"
 dependencies = [
  "loom",
  "zerocopy",
@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=eac7fccaec9778bb7dc68c6d50a591d6b0094e49#eac7fccaec9778bb7dc68c6d50a591d6b0094e49"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=c4db7088d946e801a9175fa872e5bae837c8ceb2#c4db7088d946e801a9175fa872e5bae837c8ceb2"
 dependencies = [
  "busbar-ffi",
  "memchr",
