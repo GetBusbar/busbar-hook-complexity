@@ -380,15 +380,17 @@ fn the_wire_is_the_recorded_golden() {
             Vec::new()
         });
     }
-    // Every view under the standard settings, once per answer the CHILD step can give.
+    // Every view under the first two answers, and the views that reach the child under every answer.
+    let few: Vec<(u32, &[u8])> = [0, 1, 7, 24, 25].iter().map(|&n| calls[n]).collect();
     for (n, answer) in answers().iter().enumerate() {
         wire.push_str("# child answer ");
         wire.push_str(&n.to_string());
         wire.push('\n');
+        let picked = if n < 2 { &calls } else { &few };
         wire += &golden::hook(
             &busbar_hook_complexity::PLUGIN,
             SETTINGS.as_bytes(),
-            &calls,
+            picked,
             |_| answer.clone(),
         );
     }
