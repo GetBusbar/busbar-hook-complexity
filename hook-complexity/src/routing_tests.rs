@@ -2,15 +2,22 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::config::{Config, MissingConfidence, MAX_TIERS};
-use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
+use crate::fixture::{conversation, order_of, standard, view, Answer, SETTINGS, STANDARD_REQUEST};
 use crate::routing::{
-    abstain, classify, prefer, request, Answer, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE,
-    FIELD_TOOL_COUNT, READS_CONTENT_TYPE,
+    abstain, classify, prefer, request, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT,
+    READS_CONTENT_TYPE,
 };
-use busbar_plugin_sdk::hook::{
-    tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_ABSTAIN, VERB_PRIORITIZE,
-};
+use busbar_plugin_sdk::hook::{tag, CandidateRec, S_CONTENT_TYPE};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::typed::hook::View;
+
+/// The opinion `prefer` gives for `view` and `tier`.
+fn preferred(view: &[u8], tier: &crate::config::Tier) -> Answer {
+    let mut answer = Answer::default();
+    answer.abstained = prefer(&mut answer, View::new(view), tier).unwrap();
+    assert_eq!(answer.opinions, 1);
+    answer
+}
 
 fn cfg() -> Config {
     Config::parse(SETTINGS.as_bytes()).unwrap().0
@@ -18,7 +25,7 @@ fn cfg() -> Config {
 
 fn payload(view: &[u8], cfg: &Config) -> Result<Vec<u8>, &'static str> {
     let tail = cfg.tail().expect("test settings fit the byte limit");
-    request(view, cfg, &tail).map(|request| request.as_bytes().to_vec())
+    request(View::new(view), cfg, &tail).map(|request| request.as_slice().to_vec())
 }
 
 fn answer(confidence: &str) -> Vec<u8> {
@@ -486,7 +493,7 @@ fn classification_reads_only_its_declared_content_type() {
     // The tier's candidates are member names.
     let tier = cfg.tiers.iter().find(|t| t.label == "hard").unwrap();
     let members = view(0, true, None, &[(4, "large"), (5, "small")]);
-    let answer = prefer(Reply::new(), &members, tier).unwrap();
+    let answer = preferred(&members, tier);
     assert_eq!(order_of(&answer), Some(vec![4]));
 }
 
@@ -534,19 +541,16 @@ fn classification_request_under_the_bound_raw_but_over_it_escaped_is_refused() {
 fn classification_preference_never_invents_a_candidate() {
     let cfg = cfg();
     let easy = &cfg.tiers[0];
-    let chosen = prefer(Reply::new(), &standard(), easy).unwrap();
+    let chosen = preferred(&standard(), easy);
     assert_eq!(order_of(&chosen), Some(vec![9]));
     assert_eq!(chosen.abstained, None);
     let only_large = view(0, true, None, &[(2, "large")]);
-    let none = prefer(Reply::new(), &only_large, easy).unwrap();
+    let none = preferred(&only_large, easy);
     assert_eq!(none.abstained, Some("no_authorized_candidates"));
     assert_eq!(order_of(&none), None);
     let mut cut = standard();
     cut.truncate(cut.len() - 3);
-    assert_eq!(
-        prefer(Reply::new(), &cut, easy).unwrap().abstained,
-        Some("view_malformed")
-    );
+    assert_eq!(preferred(&cut, easy).abstained, Some("view_malformed"));
 }
 
 #[test]
@@ -565,7 +569,7 @@ fn classification_preference_checks_nested_records_even_in_unselected_candidates
         w.put_pod_tail(tag::CANDIDATE, &selected, selected_tail)
             .unwrap();
         w.put_pod_tail(tag::CANDIDATE, &other, nested).unwrap();
-        prefer(Reply::new(), w.as_bytes(), &cfg.tiers[0]).unwrap()
+        preferred(w.as_bytes(), &cfg.tiers[0])
     };
 
     let mut valid = Reply::new();
@@ -593,64 +597,31 @@ fn classification_preference_checks_nested_records_even_in_unselected_candidates
 }
 
 #[test]
-fn the_verdict_goes_out_as_verdict_then_order_and_an_abstain_as_verdict_alone() {
+fn the_opinion_is_one_prioritize_or_one_abstain() {
     let settings = SETTINGS.replace(
         r#""candidates":["small","not-authorized"]"#,
         r#""candidates":["small","medium","small"]"#,
     );
     let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
     let both = view(0, true, None, &[(9, "small"), (2, "medium")]);
-    let out = prefer(Reply::new(), &both, &cfg.tiers[0]).unwrap();
+    let out = preferred(&both, &cfg.tiers[0]);
     assert_eq!(order_of(&out), Some(vec![9, 2]));
-    let order = Records::new(out.records.as_bytes())
-        .nth(1)
-        .unwrap()
-        .unwrap();
-    assert_eq!(order.tag, tag::ORDER);
-    assert_eq!(order.body, [9, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(out.opinions, 1);
 
-    let out = abstain(Reply::new(), "low_confidence").unwrap();
-    assert_eq!(out.abstained, Some("low_confidence"));
-    let mut recs = Records::new(out.records.as_bytes());
-    let verdict = recs.next().unwrap().unwrap();
-    assert_eq!(verdict.tag, tag::VERDICT);
-    let v: Verdict = verdict.pod().unwrap();
-    assert_eq!((v.verb, v.reject_status), (VERB_ABSTAIN, 0));
-    assert!(recs.next().is_none());
+    let mut out = Answer::default();
+    assert_eq!(
+        abstain(&mut out, "low_confidence").unwrap(),
+        Some("low_confidence")
+    );
+    assert_eq!((out.opinions, out.order), (1, None));
 }
 
 #[test]
-fn order_fixture_rejects_a_partial_index() {
-    let mut records = Reply::new();
-    records
-        .put_pod(
-            tag::VERDICT,
-            &Verdict {
-                verb: VERB_PRIORITIZE,
-                reject_status: 0,
-            },
-        )
-        .unwrap();
-    records.put(tag::ORDER, &[9, 0, 0, 0, 0]).unwrap();
-    let answer = Answer {
-        records,
-        abstained: None,
-    };
-    assert_eq!(order_of(&answer), None);
-}
-
-#[test]
-fn priority_boundary_indices_keep_a_flat_order_body() {
+fn priority_boundary_indices_are_kept_whole() {
     let cfg = cfg();
     for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
         let candidates: Vec<(u32, &str)> = indices.iter().map(|index| (*index, "small")).collect();
-        let out = prefer(
-            Reply::new(),
-            &view(0, true, None, &candidates),
-            &cfg.tiers[0],
-        )
-        .unwrap();
+        let out = preferred(&view(0, true, None, &candidates), &cfg.tiers[0]);
         assert_eq!(order_of(&out), Some(indices));
-        assert_eq!(out.records.as_bytes().len() % 8, 0);
     }
 }
