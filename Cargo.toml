@@ -30,7 +30,7 @@ members = [
 
 [workspace.metadata.busbar]
 # No member feature is test-only: `dropped-in` ships the dropped-in door in the cdylib build.
-test-only-features = []
+test-only-features = ["busbar-hook-complexity/golden"]
 
 [workspace.package]
 edition = "2021"
