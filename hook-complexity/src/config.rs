@@ -3,7 +3,7 @@
 
 use crate::routing::{string, MIN_MESSAGES_BYTES};
 use busbar_plugin_sdk::json;
-use busbar_plugin_sdk::records::Full;
+use busbar_plugin_sdk::typed::Full;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
