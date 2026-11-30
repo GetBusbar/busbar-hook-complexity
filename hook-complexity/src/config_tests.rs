@@ -4,6 +4,7 @@
 use crate::config::{Config, MissingConfidence};
 use crate::fixture::{conversation, view};
 use crate::routing::request;
+use busbar_plugin_sdk::typed::hook::View;
 
 const GOOD: &str = r#"{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
 
@@ -88,7 +89,7 @@ fn the_input_bound_reserves_room_for_the_smallest_request() {
     let document = conversation(&[("user", "x")]);
     let bytes = view(0, true, Some(&document), &[]);
     assert_eq!(
-        request(&bytes, &cfg, &tail).unwrap().as_bytes().len(),
+        request(View::new(&bytes), &cfg, &tail).unwrap().len(),
         EXACT
     );
 
