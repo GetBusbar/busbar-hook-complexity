@@ -38,8 +38,6 @@ mod door;
     )
 )]
 mod routing;
-/// The plugin's canonical name.
-pub const NAME: &str = "busbar-hook-complexity";
 /// Registry alias and strategy word; also the plugin's one `former_names` entry.
 pub const ALIAS: &str = "complexity";
 /// The plugin header: a linked build registers it, the cdylib crate exports it.
