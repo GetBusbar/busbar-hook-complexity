@@ -1,0 +1,57 @@
+format = "busbar.conformance.cases/1"
+kind = "hook"
+
+# Former tests/abi_scan.rs: the engine R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["complexity"]
+
+[describe]
+name = "busbar-hook-complexity"
+schema = true
+
+# Former tests/suites.rs `the_hook_suite_holds`.
+[[hook]]
+name = "the hook suite holds"
+settings = '{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+
+# The settings shape has not changed since 1.x, so the one shape is the canonical one: `open` returns no CONFIG
+# and no core fragment.
+[[migrate]]
+name = "open is its own migration"
+bag = '{"classifier_model":"classifier","tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "a settings shape it does not know is refused"
+bag = '{"classifier_model":"classifier","a_newer_setting":true,"tiers":[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}]}'
+expect = { refused = "R_CONFIG" }
+
+[[open]]
+name = "two tiers open"
+settings = { classifier_model = "classifier", tiers = [
+  { label = "easy", description = "simple", candidates = ["small"] },
+  { label = "hard", description = "complex", candidates = ["large"] },
+] }
+expect = "ok"
+
+
+[[open]]
+name = "a setting it does not know is refused"
+settings = { classifier_model = "classifier", a_newer_setting = true, tiers = [
+  { label = "easy", description = "simple", candidates = ["small"] },
+  { label = "hard", description = "complex", candidates = ["large"] },
+] }
+expect = "config"
+code = "R_CONFIG"
+text = "unknown field"
+
+
+[[open]]
+name = "a malformed bag is refused"
+settings = "{ not json"
+expect = "config"
+code = "R_CONFIG"
+

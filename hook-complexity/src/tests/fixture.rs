@@ -4,31 +4,44 @@
 //! Test fixtures: the hook view as core writes it (IF §8.4), built with the SDK's own writer.
 
 use crate::door::ViewBytes;
-use crate::routing::{Answer, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE};
-use busbar_plugin_abi::hook::{tag, CandidateRec, Verdict, S_CONTENT_TYPE, VERB_PRIORITIZE};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use crate::routing::{Abstained, Opine, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE};
+use busbar_plugin_sdk::hook::{tag, CandidateRec, S_CONTENT_TYPE};
+use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::typed::hook::View;
+use busbar_plugin_sdk::typed::Full;
 
-/// A test's view is plain bytes; production reads a `ChainBytes`.
+/// A test's view is plain bytes; production reads core's lent bytes.
 impl ViewBytes for &[u8] {
-    fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(self)
+    fn with<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R {
+        f(View::new(self))
     }
 }
 
-/// The ORDER indices of a PRIORITIZE answer (VERDICT, then ORDER, nothing after); `None` for any other answer.
+/// The opinion a test records: what the pure half asked the sink for.
+#[derive(Default)]
+pub(crate) struct Answer {
+    /// The PRIORITIZE order, when one was given.
+    pub order: Option<Vec<u32>>,
+    /// How many opinions were given (exactly one, or the sink was misused).
+    pub opinions: usize,
+    pub abstained: Abstained,
+}
+
+impl Opine for Answer {
+    fn abstain(&mut self) -> Result<(), Full> {
+        self.opinions += 1;
+        Ok(())
+    }
+    fn prioritize(&mut self, set: impl IntoIterator<Item = u32>) -> Result<(), Full> {
+        self.opinions += 1;
+        self.order = Some(set.into_iter().collect());
+        Ok(())
+    }
+}
+
+/// The ORDER indices of a PRIORITIZE answer; `None` for any other answer.
 pub(crate) fn order_of(answer: &Answer) -> Option<Vec<u32>> {
-    let mut recs = Records::new(answer.records.as_bytes());
-    let head = recs.next()?.ok()?;
-    let verdict: Verdict = head.pod().ok()?;
-    if head.tag != tag::VERDICT || (verdict.verb, verdict.reject_status) != (VERB_PRIORITIZE, 0) {
-        return None;
-    }
-    let order = recs.next()?.ok()?;
-    let (words, trailing_bytes) = order.body.as_chunks::<4>();
-    if order.tag != tag::ORDER || !trailing_bytes.is_empty() || recs.next().is_some() {
-        return None;
-    }
-    Some(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
+    answer.order.clone()
 }
 
 /// A view with `tools` declared tools and the text-complete field when `complete` (projection fields), the
@@ -55,8 +68,6 @@ pub(crate) fn view(
         let rec = CandidateRec {
             index: *index,
             flags: 0,
-            context_max: 0,
-            cost_per_mtok_micros: 0,
             latency_ms: 0,
             budget_remaining_micros: 0,
             error_rate_ppm: 0,
