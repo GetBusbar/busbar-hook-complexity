@@ -3,13 +3,12 @@
 
 use crate::config::Config;
 use crate::door::ViewBytes;
-use crate::fixture::{conversation, order_of, standard, view, SETTINGS, STANDARD_REQUEST};
-use crate::routing::Answer;
+use crate::fixture::{conversation, order_of, standard, view, Answer, SETTINGS, STANDARD_REQUEST};
 use crate::{decide, Child};
-use busbar_plugin_abi::hook::{tag, CandidateRec};
-use busbar_plugin_abi::need::need::{ChildAnswer, NeedErr};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::hook::{tag, CandidateRec};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::{ChildAnswer, NeedErr};
 use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::Mutex;
@@ -86,8 +85,11 @@ const EASY: &str =
 
 fn run<C: Child>(child: &C, view: impl ViewBytes) -> (Answer, usize) {
     let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
-    let (answer, polls) = block_on(decide(child, &cfg, &tail, view));
-    (answer.unwrap(), polls)
+    let mut answer = Answer::default();
+    let (abstained, polls) = block_on(decide(child, &cfg, &tail, view, &mut answer));
+    answer.abstained = abstained.unwrap();
+    assert_eq!(answer.opinions, 1, "exactly one opinion");
+    (answer, polls)
 }
 
 #[test]
@@ -244,6 +246,6 @@ fn the_hook_decides_only_on_a_200_child_answer() {
 fn a_host_with_no_child_grant_decides_nothing() {
     let (answer, polls) = run(&Scripted::failing(NeedErr::Denied), standard().as_slice());
     assert_eq!(answer.abstained, Some("child_refused_or_timed_out"));
-    assert_eq!(answer.records.as_bytes().len(), 16, "VERDICT alone");
+    assert_eq!(answer.order, None, "no ORDER");
     assert_eq!(polls, 2, "parked once at the child, resumed once");
 }

@@ -52,6 +52,7 @@ mod config_tests;
 #[cfg(test)]
 mod decide_tests;
 #[cfg(test)]
+#[path = "tests/fixture.rs"]
 mod fixture;
 #[cfg(test)]
 mod routing_tests;

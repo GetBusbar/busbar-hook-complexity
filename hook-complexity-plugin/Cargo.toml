@@ -10,8 +10,8 @@ description = "First-party signed kind:hook plugin cdylib: the complexity hook, 
 
 [lib]
 # cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
-# rlib: what the test runner links (a cdylib-only package builds a trivial test harness and never produces the
-# library). The suites admit the cdylib `BUSBAR_PLUGIN_CDYLIB` names, produced by the release image step.
+# rlib: what the unit tests link (a cdylib-only package builds a trivial test harness and never produces the
+# library). The conformance runner admits the cdylib the release image step produces.
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -28,8 +28,8 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports. A busbar build that LINKS the hook names
 # the logic crate, which exports no symbol.
 busbar-hook-complexity = { path = "../hook-complexity" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The suites, and the R131 scan, over this plugin: the one busbar test dependency (IF §15 rule 1b).
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-hook-complexity = { path = "../hook-complexity", features = ["golden"] }
