@@ -6,10 +6,10 @@
 //! `dropped-in` feature, exports it as this image's ONE symbol, `busbar_plugin`, with
 //! `busbar_plugin_sdk::export!`, so the library carries exactly the plugin a busbar build links.
 //!
-//! This crate is `deny`, not `forbid`: the export macro's `#[unsafe(no_mangle)]` is the one reviewed exemption
-//! (a `forbid` cannot be lifted for it). No other `unsafe` exists here.
-
-#![deny(unsafe_code)]
+//! This crate forbids `unsafe_code`: the export macro's `#[unsafe(no_mangle)]` expands inside the SDK crate,
+//! not in this source. No `unsafe` exists here.
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub use busbar_hook_complexity::PLUGIN;
 
