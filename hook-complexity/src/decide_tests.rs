@@ -249,3 +249,56 @@ fn a_host_with_no_child_grant_decides_nothing() {
     assert_eq!(answer.order, None, "no ORDER");
     assert_eq!(polls, 2, "parked once at the child, resumed once");
 }
+
+/// Runs the hook under custom settings (the operator's own tier mapping).
+fn run_with<C: Child>(settings: &str, child: &C, view: impl ViewBytes) -> Answer {
+    let (cfg, tail) = Config::parse(settings.as_bytes()).unwrap();
+    let mut answer = Answer::default();
+    let (abstained, _) = block_on(decide(child, &cfg, &tail, view, &mut answer));
+    answer.abstained = abstained.unwrap();
+    assert_eq!(answer.opinions, 1, "exactly one opinion");
+    answer
+}
+
+/// The mapping is the operator's: with the two classes mapped to the opposite members from the default, the
+/// preferred tier follows the class the classifier named, not a fixed label.
+#[test]
+fn promise_complexity_classification_prefers_the_operator_mapped_tier_swapped_mapping() {
+    let swapped = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["large"]},{"label":"hard","description":"complex","candidates":["small"]}]}"#;
+    let easy = Scripted::answering(EASY);
+    let answer = run_with(swapped, &easy, standard().as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(
+        order_of(&answer),
+        Some(vec![2]),
+        "easy -> the mapped member"
+    );
+    assert_eq!(
+        easy.asked.lock().unwrap().len(),
+        1,
+        "the request is classified"
+    );
+    let hard = Scripted::answering(&EASY.replace("easy", "hard"));
+    let answer = run_with(swapped, &hard, standard().as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(
+        order_of(&answer),
+        Some(vec![9]),
+        "hard -> the mapped member"
+    );
+}
+
+/// Classification covers the request: each class maps to its own tier, and the classifier is told the
+/// configured classes (labels and descriptions) so the answer is a class of this operator's mapping.
+#[test]
+fn promise_complexity_classification_each_class_maps_to_its_own_tier_classes_sent_to_classifier() {
+    let child = Scripted::answering(EASY);
+    let (answer, _) = run(&child, standard().as_slice());
+    assert_eq!(order_of(&answer), Some(vec![9]));
+    let asked = child.asked.lock().unwrap();
+    let body = std::str::from_utf8(&asked[0]).unwrap();
+    assert!(body.contains(r#""label":"easy""#) && body.contains(r#""label":"hard""#));
+    assert!(
+        body.contains(r#""description":"simple""#) && body.contains(r#""description":"complex""#)
+    );
+}
