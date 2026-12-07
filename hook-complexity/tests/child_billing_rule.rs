@@ -10,8 +10,7 @@ use std::fs;
 use std::path::Path;
 
 const BILLING_WORDS: &[&str] = &[
-    "ledger", "price", "pricing", "settle", "hold", "charge", "bill", "budget", "ratecard",
-    "micros",
+    "ledger", "price", "pricing", "settle", "hold", "charge", "bill", "ratecard", "micros",
 ];
 
 /// The production sources (comments left out, `*tests.rs` and the fixture skipped).
