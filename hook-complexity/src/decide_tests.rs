@@ -302,3 +302,70 @@ fn promise_complexity_classification_each_class_maps_to_its_own_tier_classes_sen
         body.contains(r#""description":"simple""#) && body.contains(r#""description":"complex""#)
     );
 }
+
+/// A child as core serves it under one parent unit (`hook_child::ChildSlot`): the first ask runs the route and
+/// its outcome stands for every later ask of the same unit, retries and failover included. `route_runs` counts
+/// the times the classifier route is actually run; `live` is the answer a re-run would get.
+struct Memoised {
+    first: Mutex<Option<(u16, String)>>,
+    live: Mutex<(u16, String)>,
+    route_runs: Mutex<usize>,
+    asked: Mutex<Vec<Vec<u8>>>,
+}
+impl Child for Memoised {
+    fn ask<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<ChildAnswer, NeedErr>> + Send + 'a {
+        self.asked.lock().unwrap().push(payload.to_vec());
+        let mut first = self.first.lock().unwrap();
+        let (status, body) = first
+            .get_or_insert_with(|| {
+                *self.route_runs.lock().unwrap() += 1;
+                self.live.lock().unwrap().clone()
+            })
+            .clone();
+        async move {
+            Ok(ChildAnswer {
+                status,
+                body: SecureVec::from(body),
+            })
+        }
+    }
+}
+
+/// The child is memoised across failover: when the walk fails over and the hook is asked again for the same
+/// parent unit, the hook asks with the byte-identical request (so core's one-child-per-unit slot answers it),
+/// reaches the same decision even though a re-run of the classifier would say otherwise, and the classifier
+/// route is run once. The hook keeps no state of its own that could make the second decision differ.
+#[test]
+fn the_child_is_memoised_across_failover_one_route_run_and_one_decision() {
+    let child = Memoised {
+        first: Mutex::new(None),
+        live: Mutex::new((200, EASY.to_owned())),
+        route_runs: Mutex::new(0),
+        asked: Mutex::new(Vec::new()),
+    };
+    let view = standard();
+    let (first, _) = run(&child, view.as_slice());
+    *child.live.lock().unwrap() = (200, EASY.replace("easy", "hard"));
+    let (failover, _) = run(&child, view.as_slice());
+    assert_eq!(order_of(&first), Some(vec![9]));
+    assert_eq!(
+        order_of(&failover),
+        order_of(&first),
+        "the failover attempt decides as the first did"
+    );
+    assert_eq!(
+        *child.route_runs.lock().unwrap(),
+        1,
+        "the classifier route ran once"
+    );
+    let asked = child.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "each decision asks once");
+    assert_eq!(
+        asked[0], asked[1],
+        "the same request, so core's slot applies"
+    );
+    assert_eq!(asked[0].as_slice(), STANDARD_REQUEST);
+}
