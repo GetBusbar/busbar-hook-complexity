@@ -328,7 +328,7 @@ impl Child for Memoised {
         async move {
             Ok(ChildAnswer {
                 status,
-                body: SecureVec::from(body),
+                body: SecureVec::from(body.into_bytes()),
             })
         }
     }
