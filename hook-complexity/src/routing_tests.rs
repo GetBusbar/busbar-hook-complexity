@@ -625,3 +625,84 @@ fn priority_boundary_indices_are_kept_whole() {
         assert_eq!(order_of(&out), Some(indices));
     }
 }
+
+#[test]
+fn another_content_type_is_the_reason_even_without_a_completeness_attestation() {
+    let cfg = cfg();
+    let document = conversation(&[("user", "latest")]);
+    // A plane that does not project conversation1 has no reason to attest its text complete.
+    for complete in [None, Some(&b"0"[..])] {
+        let mut w = Reply::new();
+        if let Some(complete) = complete {
+            w.put_pair(tag::P_FIELD, FIELD_TEXT_COMPLETE, complete)
+                .unwrap();
+        }
+        w.put_fact_text(S_CONTENT_TYPE, "responses1").unwrap();
+        w.put(tag::CONTENT, document.as_bytes()).unwrap();
+        assert_eq!(
+            payload(w.as_bytes(), &cfg),
+            Err("unsupported_content_type"),
+            "{complete:?}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_in_another_schema_is_unsupported_even_when_its_shape_differs() {
+    let cfg = cfg();
+    for result in [
+        r#"{"version":2,"label":"easy","confidence":0.9,"source":"jev","schema":"jev-choice-v2","rationale":"x"}"#,
+        r#"{"version":"2","label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#,
+        r#"{"version":1.5,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#,
+        r#"{"version":1,"label":"easy","confidence":1,"source":"other","schema":"other-v1","extra":true}"#,
+    ] {
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unsupported_result_schema"),
+            "{result}"
+        );
+    }
+    // An answer that names this hook's own schema but breaks its shape is still a malformed one.
+    for result in [
+        r#"{"version":1,"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1","rationale":"x"}"#,
+        r#"{"version":1,"label":7,"confidence":1,"source":"nanojev","schema":"nanojev-choice-v1"}"#,
+        r#"{"label":"easy","confidence":1,"source":"jev","schema":"jev-choice-v1"}"#,
+        r#"{"version":2,"label":"easy","confidence":1,"source":"jev"}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("malformed_result"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn a_preference_keeps_the_view_order_not_the_tier_order() {
+    let settings = SETTINGS.replace(
+        r#""candidates":["small","not-authorized"]"#,
+        r#""candidates":["medium","small"]"#,
+    );
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
+    let out = preferred(
+        &view(0, true, None, &[(9, "small"), (4, "large"), (2, "medium")]),
+        &cfg.tiers[0],
+    );
+    assert_eq!(order_of(&out), Some(vec![9, 2]));
+}
+
+#[test]
+fn a_label_names_a_tier_only_when_it_matches_exactly() {
+    let cfg = cfg();
+    for label in ["EASY", "Easy", "easy-ish", "eas", " easy", "easy "] {
+        let result = format!(
+            r#"{{"version":1,"label":"{label}","confidence":1,"source":"jev","schema":"jev-choice-v1"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unknown_tier"),
+            "{label}"
+        );
+    }
+}
