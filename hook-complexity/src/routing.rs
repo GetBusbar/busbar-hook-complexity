@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 
 /// Why the hook abstained (for the log; the reason goes no further), or `None` when it gave an opinion.
@@ -89,17 +90,17 @@ impl<'de> Visitor<'de> for ProbabilityLabel {
 
 impl<'de: 'a, 'a> Deserialize<'de> for Probabilities<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Distribution;
+        struct Distribution<'a>(PhantomData<&'a str>);
 
-        impl<'de> Visitor<'de> for Distribution {
-            type Value = Probabilities<'de>;
+        impl<'de: 'a, 'a> Visitor<'de> for Distribution<'a> {
+            type Value = Probabilities<'a>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a map from tier labels to probabilities")
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = SmallVec::<[(Cow<'de, str>, f64); MAX_TIERS]>::new();
+                let mut values = SmallVec::<[(Cow<'a, str>, f64); MAX_TIERS]>::new();
                 let mut invalid = false;
                 // Keep decoding numeric values so a malformed result still takes precedence.
                 while let Some(label) = map.next_key_seed(ProbabilityLabel)? {
@@ -118,7 +119,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for Probabilities<'a> {
             }
         }
 
-        d.deserialize_map(Distribution)
+        d.deserialize_map(Distribution(PhantomData))
     }
 }
 
