@@ -60,6 +60,7 @@ version = "1.6.0"
 dependencies = [
  "busbar-plugin-sdk",
  "serde",
+ "smallvec",
 ]
 
 [[package]]

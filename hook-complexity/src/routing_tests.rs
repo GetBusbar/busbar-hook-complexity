@@ -204,6 +204,7 @@ fn classification_bounds_probability_entries_and_checks_surplus_values() {
 
     for (surplus, expected) in [
         ("", Ok("easy")),
+        (r#","e\u0061sy":0"#, Err("invalid_probability_schema")),
         (r#","extra":0"#, Err("invalid_probability_schema")),
         (r#","extra":0,"other":false"#, Err("malformed_result")),
     ] {
@@ -211,6 +212,37 @@ fn classification_bounds_probability_entries_and_checks_surplus_values() {
         assert_eq!(
             classify(answer.as_bytes(), &cfg).map(|tier| tier.label.as_str()),
             expected
+        );
+    }
+}
+
+#[test]
+fn escaped_probability_labels_take_the_same_validation_path_as_literal_labels() {
+    for (probabilities, expected) in [
+        (r#"{"hard":0.5,"e\u0061sy":0.5}"#, Ok("easy")),
+        (
+            r#"{"h\u0061rd":0.75,"easy":0.25}"#,
+            Err("choice_contradicts_probabilities"),
+        ),
+        (
+            r#"{"hard":0.75,"e\u0061sy":0.125}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"hard":0.5,"easy":0.5,"e\u0061sy":0}"#,
+            Err("invalid_probability_schema"),
+        ),
+        (
+            r#"{"hard":0.5,"easy":0.5,"e\u0061sy":false}"#,
+            Err("malformed_result"),
+        ),
+    ] {
+        let answer =
+            choice_with_probabilities(probabilities).replacen('{', r#"{"confidence":1,"#, 1);
+        assert_eq!(
+            classify(answer.as_bytes(), &cfg()).map(|tier| tier.label.as_str()),
+            expected,
+            "{probabilities}",
         );
     }
 }
