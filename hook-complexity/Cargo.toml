@@ -21,6 +21,7 @@ crate-type = ["rlib"]
 [dependencies]
 busbar-plugin-sdk = { workspace = true, features = ["json"] }
 serde = { workspace = true }
+smallvec = { workspace = true }
 
 [features]
 # Test only (listed in `test-only-features`, so the image core admits never has it): the SDK's host side, which
