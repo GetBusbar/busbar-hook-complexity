@@ -490,11 +490,12 @@ pub(crate) fn request(
     }
     // Core lends the text-complete field only beside the content, so an ungranted prompt lacks both.
     let document = view.content.ok_or("prompt_not_granted")?;
-    if view.text_complete != Some(1) {
-        return Err("incomplete_text_projection");
-    }
+    // The content type comes first: a plane that does not project conversation1 has no text to attest complete.
     if view.content_type != Some(READS_CONTENT_TYPE) {
         return Err("unsupported_content_type");
+    }
+    if view.text_complete != Some(1) {
+        return Err("incomplete_text_projection");
     }
     let document = std::str::from_utf8(document).map_err(|_| UNSUPPORTED)?;
     let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
@@ -514,15 +515,44 @@ pub(crate) fn request(
     Ok(out)
 }
 
-/// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
-pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
-    let value: Classification<'_> = json::parse(bytes).map_err(|_| "malformed_result")?;
-    if value.version != 1
-        || !matches!(
-            (&*value.source, &*value.schema),
+/// Whether `version`, `source` and `schema` name an answer schema this hook reads.
+fn supported(version: u32, source: &str, schema: &str) -> bool {
+    version == 1
+        && matches!(
+            (source, schema),
             ("jev", "jev-choice-v1") | ("nanojev", "nanojev-choice-v1")
         )
-    {
+}
+
+/// Why an answer that does not parse as [`Classification`] is refused. One that names a schema this hook does
+/// not read is an unsupported schema whatever its other fields, so the log tells a version mismatch apart from a
+/// corrupt answer.
+fn unparsed(bytes: &[u8]) -> &'static str {
+    #[derive(Deserialize)]
+    struct Named<'a, V> {
+        version: V,
+        #[serde(borrow)]
+        source: Cow<'a, str>,
+        #[serde(borrow)]
+        schema: Cow<'a, str>,
+    }
+    if let Ok(named) = json::parse::<Named<'_, u32>>(bytes) {
+        if supported(named.version, &named.source, &named.schema) {
+            return "malformed_result";
+        }
+        return "unsupported_result_schema";
+    }
+    // A version that is no unsigned integer is never version 1.
+    if json::parse::<Named<'_, IgnoredAny>>(bytes).is_ok() {
+        return "unsupported_result_schema";
+    }
+    "malformed_result"
+}
+
+/// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
+pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
+    let value: Classification<'_> = json::parse(bytes).map_err(|_| unparsed(bytes))?;
+    if !supported(value.version, &value.source, &value.schema) {
         return Err("unsupported_result_schema");
     }
     let tier = cfg
