@@ -677,3 +677,32 @@ fn an_answer_in_another_schema_is_unsupported_even_when_its_shape_differs() {
         );
     }
 }
+
+#[test]
+fn a_preference_keeps_the_view_order_not_the_tier_order() {
+    let settings = SETTINGS.replace(
+        r#""candidates":["small","not-authorized"]"#,
+        r#""candidates":["medium","small"]"#,
+    );
+    let (cfg, _) = Config::parse(settings.as_bytes()).unwrap();
+    let out = preferred(
+        &view(0, true, None, &[(9, "small"), (4, "large"), (2, "medium")]),
+        &cfg.tiers[0],
+    );
+    assert_eq!(order_of(&out), Some(vec![9, 2]));
+}
+
+#[test]
+fn a_label_names_a_tier_only_when_it_matches_exactly() {
+    let cfg = cfg();
+    for label in ["EASY", "Easy", "easy-ish", "eas", " easy", "easy "] {
+        let result = format!(
+            r#"{{"version":1,"label":"{label}","confidence":1,"source":"jev","schema":"jev-choice-v1"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unknown_tier"),
+            "{label}"
+        );
+    }
+}
