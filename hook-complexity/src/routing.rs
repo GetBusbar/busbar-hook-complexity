@@ -119,23 +119,26 @@ pub(crate) const FIELD_HAS_TOOLS: &str = "has_tools";
 /// The required text-completeness projection field (`P_FIELD`, decimal `1` when complete).
 pub(crate) const FIELD_TEXT_COMPLETE: &str = "request_text_complete";
 
-/// The parts of the view this hook reads: projection fields, the content type and the content document.
+/// The parts of the view this hook reads: projection fields, the content type, the content document and
+/// (when validating for dispatch) whether every candidate is well-framed and at least one matches a tier.
 struct Seen<'a> {
     tool_count: Option<u64>,
     has_tools: Option<u64>,
     text_complete: Option<u64>,
     content_type: Option<&'a str>,
     content: Option<&'a [u8]>,
+    candidates: Result<bool, &'static str>,
 }
 
 impl<'a> Seen<'a> {
-    fn read(view: View<'a>) -> Result<Self, &'static str> {
+    fn read(view: View<'a>, cfg: Option<&Config>) -> Result<Self, &'static str> {
         let mut seen = Seen {
             tool_count: None,
             has_tools: None,
             text_complete: None,
             content_type: None,
             content: None,
+            candidates: Ok(false),
         };
         for item in view.items() {
             match item.map_err(|_| "view_malformed")? {
@@ -158,6 +161,17 @@ impl<'a> Seen<'a> {
                 }
                 Item::Content(body) if *seen.content.get_or_insert(body) != body => {
                     return Err("view_malformed");
+                }
+                Item::Candidate(candidate) => {
+                    if let (Some(cfg), Ok(any)) = (cfg, &mut seen.candidates) {
+                        match candidate_member(&candidate) {
+                            Ok(member) => {
+                                *any =
+                                    *any || cfg.tiers.iter().any(|tier| tier.names_member(member));
+                            }
+                            Err(()) => seen.candidates = Err("view_malformed"),
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -493,15 +507,7 @@ fn put_within(out: &mut SecureVec, limit: usize, bytes: &[u8]) -> Result<(), ()>
     out.extend(bytes).map_err(|_| ())
 }
 
-/// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
-/// holds more than `max_input_bytes` and is wiped when the caller finishes or drops it. An `Err` is the reason
-/// the hook abstains without asking the classifier.
-pub(crate) fn request(
-    view: View<'_>,
-    cfg: &Config,
-    tail: &[u8],
-) -> Result<SecureVec, &'static str> {
-    let view = Seen::read(view)?;
+fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec, &'static str> {
     if view.tool_count.unwrap_or(0) != 0 || view.has_tools.unwrap_or(0) != 0 {
         return Err(TOOLS_PRESENT);
     }
@@ -530,6 +536,35 @@ pub(crate) fn request(
     put_within(&mut out, limit, MESSAGES_END).map_err(|_| TOO_LARGE)?;
     put_within(&mut out, limit, tail).map_err(|_| TOO_LARGE)?;
     Ok(out)
+}
+
+/// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
+/// holds more than `max_input_bytes` and is wiped when the caller finishes or drops it. An `Err` is the reason
+/// the hook abstains without asking the classifier.
+#[cfg(test)]
+pub(crate) fn request(
+    view: View<'_>,
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<SecureVec, &'static str> {
+    let view = Seen::read(view, None)?;
+    build_request(&view, cfg, tail)
+}
+
+/// One pre-dispatch view pass: reads the projection, validates candidates alongside it, builds the child
+/// request, and checks candidate eligibility only after request validation succeeds so abstention precedence
+/// stays unchanged.
+pub(crate) fn prepare(
+    view: View<'_>,
+    cfg: &Config,
+    tail: &[u8],
+) -> Result<SecureVec, &'static str> {
+    let seen = Seen::read(view, Some(cfg))?;
+    let request = build_request(&seen, cfg, tail)?;
+    if !seen.candidates? {
+        return Err("no_candidates_match_any_tier");
+    }
+    Ok(request)
 }
 
 /// Whether `version`, `source` and `schema` name an answer schema this hook reads.
@@ -639,13 +674,6 @@ fn candidate_member<'a>(candidate: &Candidate<'a>) -> Result<&'a str, ()> {
         }
     }
     member.ok_or(())
-}
-
-/// Ensure there is at least one candidate the hook could prioritize before asking the classifier.
-pub(crate) fn check_candidates(view: View<'_>, cfg: &Config) -> Result<(), &'static str> {
-    check_members(view, "no_candidates_match_any_tier", |member| {
-        cfg.tiers.iter().any(|tier| tier.names_member(member))
-    })
 }
 
 /// Look for a match, and validate every candidate even after finding one.
