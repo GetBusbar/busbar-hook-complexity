@@ -266,3 +266,49 @@ fn settings_limits_admit_their_bounds_and_refuse_one_past() {
     assert!(!refused(&selector(256)));
     assert!(refused(&selector(257)));
 }
+
+#[test]
+fn tier_labels_and_descriptions_are_bounded_in_utf8_bytes_from_one() {
+    assert_eq!(
+        Config::parse(
+            GOOD.replace(r#""label":"easy""#, r#""label":"""#)
+                .as_bytes()
+        )
+        .err()
+        .as_deref(),
+        Some("tiers[0].label must be 1 to 128 UTF-8 bytes long")
+    );
+    // Two bytes per character: the bound counts bytes, not characters.
+    let label = |chars: usize| {
+        GOOD.replace(
+            r#""label":"easy""#,
+            &format!(r#""label":"{}""#, "é".repeat(chars)),
+        )
+    };
+    assert!(!refused(&label(64)));
+    assert_eq!(
+        Config::parse(label(65).as_bytes()).err().as_deref(),
+        Some("tiers[0].label must be 1 to 128 UTF-8 bytes long")
+    );
+    let description = |chars: usize| {
+        GOOD.replace(
+            r#""description":"simple""#,
+            &format!(r#""description":"{}""#, "é".repeat(chars)),
+        )
+    };
+    assert!(!refused(&description(2_048)));
+    assert_eq!(
+        Config::parse(description(2_049).as_bytes())
+            .err()
+            .as_deref(),
+        Some("tiers[0].description must be 1 to 4096 UTF-8 bytes long")
+    );
+}
+
+#[test]
+fn the_only_mode_is_prefer() {
+    assert!(!refused(&with(r#""mode":"prefer""#)));
+    for bad in [r#""mode":"restrict""#, r#""mode":"Prefer""#, r#""mode":"""#] {
+        assert!(refused(&with(bad)), "{bad}");
+    }
+}
