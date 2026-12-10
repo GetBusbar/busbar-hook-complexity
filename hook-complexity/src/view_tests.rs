@@ -73,3 +73,82 @@ fn accepts_matching_content_types_and_documents() {
         assert_eq!(content.as_deref(), Some(&b"sample"[..]));
     }
 }
+
+#[test]
+fn tool_bearing_views_skip_candidate_inspection_while_keeping_outer_validation() {
+    use super::{prepare, FIELD_HAS_TOOLS, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT};
+    use crate::config::Config;
+    use crate::fixture::{conversation, view, SETTINGS};
+    use busbar_plugin_sdk::hook::CandidateRec;
+
+    let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
+    let doc = conversation(&[("user", "latest")]);
+
+    // When tool_count != 0 appears before candidates, candidate inspection is skipped so
+    // Seen::read does not scan candidate parts or search tiers.
+    let tool_count_view = view(1, true, Some(&doc), &[(9, "small"), (2, "large")]);
+    let seen = Seen::read(View::new(&tool_count_view), Some(&cfg)).unwrap();
+    assert_eq!(seen.candidates, Ok(false));
+    assert_eq!(
+        prepare(View::new(&tool_count_view), &cfg, &tail).err(),
+        Some("unsupported_tool_projection")
+    );
+
+    // When has_tools != 0 appears before a candidate with a malformed nested tail, nested
+    // candidate parts are skipped and tool abstention is still returned.
+    let head = CandidateRec {
+        index: 9,
+        flags: 0,
+        latency_ms: 0,
+        budget_remaining_micros: 0,
+        error_rate_ppm: 0,
+        breaker: 0,
+        rate_headroom_ppm: 0,
+        latency_p95_ms: 0,
+        weight: 1,
+        available_concurrency: 1,
+    };
+    let mut has_tools_bad_cand = Reply::new();
+    has_tools_bad_cand
+        .put_pair(tag::P_FIELD, FIELD_HAS_TOOLS, b"1")
+        .unwrap();
+    has_tools_bad_cand
+        .put_pair(tag::P_FIELD, FIELD_TEXT_COMPLETE, b"1")
+        .unwrap();
+    has_tools_bad_cand
+        .put_pod_tail(tag::CANDIDATE, &head, &[1, 2, 3])
+        .unwrap();
+    let seen = Seen::read(View::new(has_tools_bad_cand.as_bytes()), Some(&cfg)).unwrap();
+    assert_eq!(seen.candidates, Ok(false));
+    assert_eq!(
+        prepare(View::new(has_tools_bad_cand.as_bytes()), &cfg, &tail).err(),
+        Some("unsupported_tool_projection")
+    );
+
+    // Outer-view validation after skipped candidates is retained and keeps error precedence.
+    let mut conflicting_outer = Reply::new();
+    conflicting_outer
+        .put_pair(tag::P_FIELD, FIELD_TOOL_COUNT, b"1")
+        .unwrap();
+    conflicting_outer
+        .put_pod_tail(tag::CANDIDATE, &head, &[1, 2, 3])
+        .unwrap();
+    conflicting_outer
+        .put_pair(tag::P_FIELD, FIELD_TOOL_COUNT, b"0")
+        .unwrap();
+    assert_eq!(
+        Seen::read(View::new(conflicting_outer.as_bytes()), Some(&cfg)).err(),
+        Some("view_malformed")
+    );
+    assert_eq!(
+        prepare(View::new(conflicting_outer.as_bytes()), &cfg, &tail).err(),
+        Some("view_malformed")
+    );
+
+    let mut truncated_outer = has_tools_bad_cand.as_bytes().to_vec();
+    truncated_outer.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(
+        prepare(View::new(&truncated_outer), &cfg, &tail).err(),
+        Some("view_malformed")
+    );
+}
