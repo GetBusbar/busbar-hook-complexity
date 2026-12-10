@@ -74,13 +74,10 @@ pub(crate) async fn decide<C: Child, O: Opine>(
     view: impl ViewBytes,
     out: &mut O,
 ) -> Result<Abstained, Full> {
-    let request = match view.with(|view| routing::request(view, cfg, tail)) {
+    let request = match view.with(|view| routing::prepare(view, cfg, tail)) {
         Ok(request) => request,
         Err(reason) => return routing::abstain(out, reason),
     };
-    if let Err(reason) = view.with(|view| routing::check_candidates(view, cfg)) {
-        return routing::abstain(out, reason);
-    }
     let answer = answered(child.ask(request.as_slice()).await);
     drop(request);
     match answer.and_then(|answer| routing::classify(&answer, cfg)) {
