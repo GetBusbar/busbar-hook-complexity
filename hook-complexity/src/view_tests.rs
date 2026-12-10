@@ -41,7 +41,7 @@ fn probability_storage_stays_inline_at_the_limit() {
 }
 
 fn read(bytes: &[u8]) -> Result<(Option<String>, Option<Vec<u8>>), &'static str> {
-    Seen::read(View::new(bytes)).map(|seen| {
+    Seen::read(View::new(bytes), None).map(|seen| {
         (
             seen.content_type.map(str::to_owned),
             seen.content.map(<[u8]>::to_vec),
