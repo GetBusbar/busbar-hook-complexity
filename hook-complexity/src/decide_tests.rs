@@ -369,3 +369,61 @@ fn the_child_is_memoised_across_failover_one_route_run_and_one_decision() {
     );
     assert_eq!(asked[0].as_slice(), STANDARD_REQUEST);
 }
+
+#[test]
+fn admitted_decision_reads_the_view_once_before_dispatch_and_preserves_precedence() {
+    use busbar_plugin_sdk::typed::hook::View;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingView<'a> {
+        bytes: &'a [u8],
+        reads: &'a AtomicUsize,
+    }
+    impl ViewBytes for CountingView<'_> {
+        fn with<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            f(View::new(self.bytes))
+        }
+    }
+
+    let bytes = standard();
+    let reads = AtomicUsize::new(0);
+    let child = Scripted::answering(EASY);
+    let (answer, _) = run(
+        &child,
+        CountingView {
+            bytes: &bytes,
+            reads: &reads,
+        },
+    );
+    assert_eq!(order_of(&answer), Some(vec![9]));
+    // Once before dispatch (projection + candidate check), once after to write the preference.
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    // A request validation failure still takes precedence over a malformed candidate tail.
+    let document = conversation(&[("user", &"a".repeat(16_300))]);
+    let source = view(0, true, Some(&document), &[(2, "large")]);
+    let mut bad = Reply::new();
+    for record in Records::new(&source) {
+        let record = record.unwrap();
+        if record.tag == tag::CANDIDATE {
+            let (head, _) = record.pod_tail::<CandidateRec>().unwrap();
+            bad.put_pod(tag::CANDIDATE, &head).unwrap();
+            continue;
+        }
+        bad.put(record.tag, record.body).unwrap();
+    }
+    let reads = AtomicUsize::new(0);
+    let child = Scripted::answering(EASY);
+    let (answer, polls) = run(
+        &child,
+        CountingView {
+            bytes: bad.as_bytes(),
+            reads: &reads,
+        },
+    );
+    assert_eq!(answer.abstained, Some("input_byte_limit"));
+    assert_eq!(polls, 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(child.asked.lock().unwrap().is_empty());
+}
