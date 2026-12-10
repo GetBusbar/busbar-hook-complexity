@@ -11,8 +11,8 @@ use busbar_plugin_sdk::typed::hook::{Candidate, Item, OpinionIo, Part, Signal, V
 use busbar_plugin_sdk::typed::Full;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -44,43 +44,74 @@ struct Classification<'a> {
     #[serde(borrow)]
     label: Cow<'a, str>,
     confidence: Option<f64>,
-    probabilities: Option<Probabilities>,
+    #[serde(borrow)]
+    probabilities: Option<Probabilities<'a>>,
     #[serde(borrow)]
     source: Cow<'a, str>,
     #[serde(borrow)]
     schema: Cow<'a, str>,
 }
 
-struct Probabilities {
-    values: BTreeMap<String, f64>,
+struct Probabilities<'a> {
+    values: SmallVec<[(Cow<'a, str>, f64); MAX_TIERS]>,
     invalid: bool,
 }
 
-impl<'de> Deserialize<'de> for Probabilities {
+struct ProbabilityLabel;
+
+impl<'de> DeserializeSeed<'de> for ProbabilityLabel {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_string(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ProbabilityLabel {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, label: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(label))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, label: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(label.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, label: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(label))
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Probabilities<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Distribution;
 
         impl<'de> Visitor<'de> for Distribution {
-            type Value = Probabilities;
+            type Value = Probabilities<'de>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a map from tier labels to probabilities")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Probabilities, A::Error> {
-                let mut values = BTreeMap::new();
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = SmallVec::<[(Cow<'de, str>, f64); MAX_TIERS]>::new();
                 let mut invalid = false;
                 // Keep decoding numeric values so a malformed result still takes precedence.
-                while let Some((label, probability)) = map.next_entry::<String, f64>()? {
+                while let Some(label) = map.next_key_seed(ProbabilityLabel)? {
+                    let probability = map.next_value::<f64>()?;
                     if values.len() == MAX_TIERS {
                         invalid = true;
                         continue;
                     }
-                    match values.entry(label) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(probability);
-                        }
-                        Entry::Occupied(_) => invalid = true,
+                    // Preserve lexicographic summation order and keep the first value for a label.
+                    match values.binary_search_by(|(key, _)| key.cmp(&label)) {
+                        Ok(_) => invalid = true,
+                        Err(at) => values.insert(at, (label, probability)),
                     }
                 }
                 Ok(Probabilities { values, invalid })
@@ -565,15 +596,13 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         invalid,
     }) = value.probabilities
     {
+        let find = |label: &str| probabilities.binary_search_by(|(key, _)| key.as_ref().cmp(label));
         if invalid
             || probabilities.len() != cfg.tiers.len()
-            || cfg
-                .tiers
-                .iter()
-                .any(|t| !probabilities.contains_key(&t.label))
+            || cfg.tiers.iter().any(|t| find(&t.label).is_err())
             || probabilities
-                .values()
-                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+                .iter()
+                .any(|(_, p)| !p.is_finite() || !(0.0..=1.0).contains(p))
         {
             return Err("invalid_probability_schema");
         }
@@ -581,14 +610,13 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         let terms = u32::try_from(probabilities.len()).map_err(|_| "invalid_probability_schema")?;
         // Match the classifier's allowance for rounding while parsing and adding each term.
         let rounding = f64::from(terms) * f64::EPSILON;
-        let sum = probabilities.values().sum::<f64>();
+        let sum = probabilities.iter().map(|(_, p)| p).sum::<f64>();
         if !(1.0 - SUM_TOLERANCE - rounding..=1.0 + SUM_TOLERANCE + rounding).contains(&sum) {
             return Err("invalid_probability_schema");
         }
-        if probabilities
-            .values()
-            .any(|p| *p > probabilities[&*value.label])
-        {
+        let selected =
+            probabilities[find(&value.label).map_err(|_| "invalid_probability_schema")?].1;
+        if probabilities.iter().any(|(_, p)| *p > selected) {
             return Err("choice_contradicts_probabilities");
         }
     }
