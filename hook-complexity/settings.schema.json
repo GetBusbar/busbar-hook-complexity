@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -29,14 +30,16 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 32,
-      "default": 0
+      "default": 0,
+      "x-busbar-integer-token": "unsigned"
     },
     "max_input_bytes": {
       "type": "integer",
       "description": "Byte limit for the entire serialized child request, including JSON escaping. The hook refuses the settings at open unless the fixed request metadata and one user message with a single unescaped ASCII character fit.",
       "minimum": 256,
       "maximum": 65536,
-      "default": 16384
+      "default": 16384,
+      "x-busbar-integer-token": "unsigned"
     },
     "tiers": {
       "type": "array",
@@ -92,5 +95,6 @@
       ],
       "default": "prefer"
     }
-  }
+  },
+  "x-busbar-settings-profile": "integer-token-v1"
 }
