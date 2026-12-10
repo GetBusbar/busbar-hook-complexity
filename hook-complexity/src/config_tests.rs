@@ -312,3 +312,50 @@ fn the_only_mode_is_prefer() {
         assert!(refused(&with(bad)), "{bad}");
     }
 }
+
+#[test]
+fn settings_schema_publishes_unsigned_integer_token_profile_matching_open() {
+    use busbar_plugin_sdk::json::{self, JsonValueTrait as _};
+
+    for bad in [
+        with(r#""previous_messages":1.0"#),
+        with(r#""previous_messages":1e0"#),
+        with(r#""max_input_bytes":256.0"#),
+        with(r#""max_input_bytes":256e0"#),
+    ] {
+        assert!(refused(&bad), "{bad}");
+    }
+
+    let schema = json::parse_value(include_bytes!("../settings.schema.json"))
+        .expect("settings schema must be valid JSON");
+    assert_eq!(
+        schema.get("$schema").and_then(|v| v.as_str()),
+        Some("https://json-schema.org/draft/2020-12/schema")
+    );
+    assert_eq!(
+        schema
+            .get("x-busbar-settings-profile")
+            .and_then(|v| v.as_str()),
+        Some("integer-token-v1")
+    );
+    let properties = schema
+        .get("properties")
+        .expect("settings schema must declare properties");
+    for name in ["previous_messages", "max_input_bytes"] {
+        let property = properties
+            .get(name)
+            .unwrap_or_else(|| panic!("missing schema property {name}"));
+        assert_eq!(
+            property.get("type").and_then(|v| v.as_str()),
+            Some("integer"),
+            "{name}"
+        );
+        assert_eq!(
+            property
+                .get("x-busbar-integer-token")
+                .and_then(|v| v.as_str()),
+            Some("unsigned"),
+            "{name}"
+        );
+    }
+}

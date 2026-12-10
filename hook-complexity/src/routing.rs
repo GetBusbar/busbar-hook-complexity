@@ -131,6 +131,10 @@ struct Seen<'a> {
 }
 
 impl<'a> Seen<'a> {
+    fn tools_present(&self) -> bool {
+        self.tool_count.unwrap_or(0) != 0 || self.has_tools.unwrap_or(0) != 0
+    }
+
     fn read(view: View<'a>, cfg: Option<&Config>) -> Result<Self, &'static str> {
         let mut seen = Seen {
             tool_count: None,
@@ -162,7 +166,7 @@ impl<'a> Seen<'a> {
                 Item::Content(body) if *seen.content.get_or_insert(body) != body => {
                     return Err("view_malformed");
                 }
-                Item::Candidate(candidate) => {
+                Item::Candidate(candidate) if !seen.tools_present() => {
                     if let (Some(cfg), Ok(any)) = (cfg, &mut seen.candidates) {
                         match candidate_member(&candidate) {
                             Ok(member) => {
@@ -508,7 +512,7 @@ fn put_within(out: &mut SecureVec, limit: usize, bytes: &[u8]) -> Result<(), ()>
 }
 
 fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec, &'static str> {
-    if view.tool_count.unwrap_or(0) != 0 || view.has_tools.unwrap_or(0) != 0 {
+    if view.tools_present() {
         return Err(TOOLS_PRESENT);
     }
     // Core lends the text-complete field only beside the content, so an ungranted prompt lacks both.
