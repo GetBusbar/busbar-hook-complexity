@@ -58,33 +58,18 @@ struct Probabilities<'a> {
     invalid: bool,
 }
 
-struct ProbabilityLabel;
+/// Use the same borrow-or-own string decoding as the top-level classifier labels.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ProbabilityLabel<'a>(#[serde(borrow)] Cow<'a, str>);
 
-impl<'de> DeserializeSeed<'de> for ProbabilityLabel {
+struct ProbabilityLabelSeed;
+
+impl<'de> DeserializeSeed<'de> for ProbabilityLabelSeed {
     type Value = Cow<'de, str>;
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_string(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ProbabilityLabel {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a string")
-    }
-
-    fn visit_borrowed_str<E: serde::de::Error>(self, label: &'de str) -> Result<Self::Value, E> {
-        Ok(Cow::Borrowed(label))
-    }
-
-    fn visit_str<E: serde::de::Error>(self, label: &str) -> Result<Self::Value, E> {
-        Ok(Cow::Owned(label.to_owned()))
-    }
-
-    fn visit_string<E: serde::de::Error>(self, label: String) -> Result<Self::Value, E> {
-        Ok(Cow::Owned(label))
+        ProbabilityLabel::deserialize(d).map(|label| label.0)
     }
 }
 
@@ -103,7 +88,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for Probabilities<'a> {
                 let mut values = SmallVec::<[(Cow<'a, str>, f64); MAX_TIERS]>::new();
                 let mut invalid = false;
                 // Keep decoding numeric values so a malformed result still takes precedence.
-                while let Some(label) = map.next_key_seed(ProbabilityLabel)? {
+                while let Some(label) = map.next_key_seed(ProbabilityLabelSeed)? {
                     let probability = map.next_value::<f64>()?;
                     if values.len() == MAX_TIERS {
                         invalid = true;
