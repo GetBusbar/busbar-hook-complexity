@@ -359,3 +359,11 @@ fn settings_schema_publishes_unsigned_integer_token_profile_matching_open() {
         );
     }
 }
+
+#[test]
+fn non_object_settings_including_positional_arrays_are_refused() {
+    let positional = r#"["prefer","classifier",[{"label":"easy","description":"simple","candidates":["small"]},{"label":"hard","description":"complex","candidates":["large"]}],0.7,"abstain",0,16384]"#;
+    for bad in [positional, "[]", "null", "true", "123", r#""text""#, ""] {
+        assert!(refused(bad), "non-object settings must be refused: {bad}");
+    }
+}
