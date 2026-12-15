@@ -77,7 +77,7 @@ The MIN-3 `hook` plugin serves `POINT_ROUTE` through `on_io` and claims the stra
 
 The hook sends the request body through core's CHILD step (`need::op::CHILD`). Core runs the binding's granted child route, bills the caller and returns the route's status and body. The hook reads a classification only from a 200 response. Any other status causes `classifier_unavailable`. A denied, over-limit, timed-out or unavailable child causes `child_refused_or_timed_out`.
 
-The JSON body requires `version` equal to `1`, a configured tier `label`, and one of the accepted (`source`, `schema`) pairs (`jev`, `jev-choice-v1`) or (`nanojev`, `nanojev-choice-v1`). The hook rejects unknown fields.
+The JSON body requires `version` equal to `1`, a configured tier `label`, and one of the accepted (`source`, `schema`) pairs (`jev`, `jev-choice-v1`), (`nanojev`, `nanojev-choice-v1`), (`openai-decisions`, `openai-choice-v1`), or (`gemini-decisions`, `gemini-choice-v1`). The hook rejects unknown fields.
 
 ```json
 {"version":1,"label":"easy","confidence":0.8,"source":"jev","schema":"jev-choice-v1"}
