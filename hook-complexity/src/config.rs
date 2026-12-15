@@ -68,6 +68,9 @@ impl Config {
     /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
     /// nothing older to convert and an unknown key is refused, not ignored.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
+        if settings.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("complexity settings: the settings must be a JSON object".into());
+        }
         let mut cfg: Self =
             json::parse(settings).map_err(|e| format!("complexity settings: {}", e.message()))?;
         cfg.validate()?;

@@ -447,6 +447,9 @@ fn read(
         has_tools: false,
         refused: None,
     };
+    if json::exceeds_max_depth(document.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(UNSUPPORTED);
+    }
     let mut de = json::Deserializer::from_str(document);
     let parsed = scan
         .at(At::Document)
@@ -576,7 +579,10 @@ fn supported(version: u32, source: &str, schema: &str) -> bool {
     version == 1
         && matches!(
             (source, schema),
-            ("jev", "jev-choice-v1") | ("nanojev", "nanojev-choice-v1")
+            ("jev", "jev-choice-v1")
+                | ("nanojev", "nanojev-choice-v1")
+                | ("openai-decisions", "openai-choice-v1")
+                | ("gemini-decisions", "gemini-choice-v1")
         )
 }
 
