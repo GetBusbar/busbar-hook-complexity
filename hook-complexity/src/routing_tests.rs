@@ -269,6 +269,47 @@ fn classification_requires_a_supported_version_and_matching_source_schema() {
 }
 
 #[test]
+fn classification_accepts_openai_and_gemini_decisions_schemas() {
+    let cfg = cfg();
+    for (source, schema) in [
+        ("openai-decisions", "openai-choice-v1"),
+        ("gemini-decisions", "gemini-choice-v1"),
+    ] {
+        let result = format!(
+            r#"{{"version":1,"label":"hard","confidence":0.9,"probabilities":{{"easy":0.1,"hard":0.9}},"source":"{source}","schema":"{schema}"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).map(|tier| &*tier.label),
+            Ok("hard"),
+            "{result}"
+        );
+        let malformed = format!(
+            r#"{{"version":1,"label":7,"confidence":0.9,"source":"{source}","schema":"{schema}"}}"#
+        );
+        assert_eq!(
+            classify(malformed.as_bytes(), &cfg).err(),
+            Some("malformed_result"),
+            "{malformed}"
+        );
+    }
+    for (version, source, schema) in [
+        (2, "openai-decisions", "openai-choice-v1"),
+        (2, "gemini-decisions", "gemini-choice-v1"),
+        (1, "openai-decisions", "gemini-choice-v1"),
+        (1, "gemini-decisions", "openai-choice-v1"),
+    ] {
+        let result = format!(
+            r#"{{"version":{version},"label":"easy","confidence":1,"source":"{source}","schema":"{schema}"}}"#
+        );
+        assert_eq!(
+            classify(result.as_bytes(), &cfg).err(),
+            Some("unsupported_result_schema"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn classification_window_is_latest_user_and_bounded_history() {
     let cfg = cfg();
     assert_eq!(payload(&standard(), &cfg).unwrap(), STANDARD_REQUEST);
@@ -737,4 +778,17 @@ fn a_label_names_a_tier_only_when_it_matches_exactly() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn deeply_nested_request_document_abstains_without_recursing() {
+    let cfg = cfg();
+    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
+    let document = format!(
+        r#"{{"messages":[{{"role":"user","content":"hi"}}],"x":{}{}}}"#,
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+    let bytes = view(0, true, Some(&document), &[]);
+    assert_eq!(payload(&bytes, &cfg), Err("unsupported_message_projection"));
 }
