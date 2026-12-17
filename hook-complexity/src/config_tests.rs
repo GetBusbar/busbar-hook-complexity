@@ -98,7 +98,7 @@ fn the_input_bound_reserves_room_for_the_smallest_request() {
     };
     assert_eq!(
         reason,
-        "max_input_bytes must fit the fixed request metadata and a minimum message budget of 40 bytes"
+        "max_input_bytes must fit the fixed request metadata and at least 40 bytes of messages"
     );
 }
 
