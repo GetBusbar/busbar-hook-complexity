@@ -157,6 +157,42 @@ fn the_child_can_choose_a_tier_after_an_unrelated_candidate() {
 }
 
 #[test]
+fn the_child_can_choose_a_tier_before_an_unrelated_candidate() {
+    let document = conversation(&[("user", "latest")]);
+    let bytes = view(0, true, Some(&document), &[(9, "small"), (1, "medium")]);
+    let easy = Scripted::answering(EASY);
+    let (answer, polls) = run(&easy, bytes.as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(order_of(&answer), Some(vec![9]));
+    assert_eq!(polls, 2);
+    assert_eq!(easy.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_candidate_without_a_member_abstains_before_the_child_even_before_a_match() {
+    let child = Scripted::answering(EASY);
+    let document = conversation(&[("user", "latest")]);
+    let source = view(0, true, Some(&document), &[(2, "large"), (9, "small")]);
+    let mut bytes = Reply::new();
+    for record in Records::new(&source) {
+        let record = record.unwrap();
+        if record.tag == tag::CANDIDATE {
+            let (head, _) = record.pod_tail::<CandidateRec>().unwrap();
+            if head.index == 2 {
+                bytes.put_pod(tag::CANDIDATE, &head).unwrap();
+                continue;
+            }
+        }
+        bytes.put(record.tag, record.body).unwrap();
+    }
+    let (answer, polls) = run(&child, bytes.as_bytes());
+    assert_eq!(answer.abstained, Some("view_malformed"));
+    assert_eq!(order_of(&answer), None);
+    assert_eq!(polls, 1);
+    assert!(child.asked.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_candidate_without_a_member_abstains_before_the_child_even_after_a_match() {
     let child = Scripted::answering(EASY);
     let source = standard();
@@ -186,6 +222,47 @@ fn the_request_size_limit_takes_precedence_over_a_disjoint_candidate_set() {
     let document = conversation(&[("user", &"a".repeat(16_300))]);
     let bytes = view(0, true, Some(&document), &[(1, "medium")]);
     let (answer, polls) = run(&child, bytes.as_slice());
+    assert_eq!(answer.abstained, Some("input_byte_limit"));
+    assert_eq!(order_of(&answer), None);
+    assert_eq!(polls, 1);
+    assert!(child.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn default_max_input_bytes_admits_16384_refuses_16385_and_matches_schema() {
+    use busbar_plugin_sdk::json::{self, JsonValueTrait as _};
+
+    let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
+    assert_eq!(cfg.max_input_bytes, 16_384);
+    let schema = json::parse_value(include_bytes!("../settings.schema.json"))
+        .expect("settings schema must be valid JSON");
+    assert_eq!(
+        schema
+            .get("properties")
+            .and_then(|p| p.get("max_input_bytes"))
+            .and_then(|p| p.get("default"))
+            .and_then(|v| v.as_u64()),
+        Some(u64::try_from(cfg.max_input_bytes).unwrap())
+    );
+
+    let max_text = cfg.max_input_bytes - tail.len() - (crate::routing::MIN_MESSAGES_BYTES - 1);
+    let exact_doc = conversation(&[("user", &"a".repeat(max_text))]);
+    let exact_view = view(0, true, Some(&exact_doc), &[(9, "small"), (2, "large")]);
+    let child = Scripted::answering(EASY);
+    let (answer, polls) = run(&child, exact_view.as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(order_of(&answer), Some(vec![9]));
+    assert_eq!(polls, 2);
+    {
+        let asked = child.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].len(), 16_384);
+    }
+
+    let over_doc = conversation(&[("user", &"a".repeat(max_text + 1))]);
+    let over_view = view(0, true, Some(&over_doc), &[(9, "small"), (2, "large")]);
+    let child = Scripted::answering(EASY);
+    let (answer, polls) = run(&child, over_view.as_slice());
     assert_eq!(answer.abstained, Some("input_byte_limit"));
     assert_eq!(order_of(&answer), None);
     assert_eq!(polls, 1);
