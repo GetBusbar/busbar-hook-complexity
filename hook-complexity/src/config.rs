@@ -129,6 +129,9 @@ impl Config {
         out.shrink_to_fit();
         Ok(out)
     }
+    /// Authoritative settings validation. JSON Schema `minLength`/`maxLength` in
+    /// `settings.schema.json` count Unicode code points as an upper-bound pre-check, whereas this
+    /// validator enforces exact UTF-8 byte limits on every string field.
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
             return Err("classifier_model must be 1 to 256 UTF-8 bytes long".into());

@@ -22,9 +22,9 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks, this repository's Rust tests against the linked door (`PLUGIN`)
+and wire golden transcript, and the conformance suite (`testing/conformance/cases.toml`) against
+the freshly built `cdylib` (`BUSBAR_PLUGIN_CDYLIB`).
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
@@ -41,7 +41,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
 cargo build --release --locked -p busbar-hook-complexity-plugin --lib --features dropped-in
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_hook_complexity_plugin.so" cargo test --release --workspace --locked
+cargo test --release --workspace --locked
 ```
 
 The second Clippy pass applies the crate-wide rules in
