@@ -570,8 +570,8 @@ fn classification_reads_only_its_declared_content_type() {
     assert_eq!(order_of(&answer), Some(vec![4]));
 }
 
-const ESCAPES_IN: &str = r#"{"messages":[{"role":"user","content":"a \"quoted\" word\nnext\tline \\ back \u0001\u001f del \u007f café 日本 🎉 </tag>"}]}"#;
-const ESCAPES_OUT: &str = "a \\\"quoted\\\" word\\nnext\\tline \\\\ back \\u0001\\u001f del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
+const ESCAPES_IN: &str = r#"{"messages":[{"role":"user","content":"a \"quoted\" word\nnext\tline \\ back \u0001\u001f cr\r\nlf bs\b ff\f \u0008\u000c\u000d del \u007f café 日本 🎉 </tag>"}]}"#;
+const ESCAPES_OUT: &str = "a \\\"quoted\\\" word\\nnext\\tline \\\\ back \\u0001\\u001f cr\\r\\nlf bs\\b ff\\f \\b\\f\\r del \u{7f} caf\u{e9} \u{65e5}\u{672c} \u{1f389} </tag>";
 
 #[test]
 fn classification_request_escapes_exactly_what_json_requires() {
@@ -594,6 +594,42 @@ fn classification_request_at_the_bound_is_admitted_and_one_byte_more_refused() {
     assert_eq!(payload(&v, &cfg).unwrap(), exact);
     cfg.max_input_bytes = exact.len() - 1;
     assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
+}
+
+/// The request for a single user message `start{text}end`.
+fn request_around(text: &str, cfg: &Config) -> Result<Vec<u8>, &'static str> {
+    let convo = format!(r#"{{"messages":[{{"role":"user","content":"start{text}end"}}]}}"#);
+    payload(&view(0, true, Some(&convo), &[]), cfg)
+}
+
+#[test]
+fn classification_request_short_escapes_cost_two_bytes_each_against_the_bound() {
+    let mut cfg = cfg();
+    cfg.previous_messages = 0;
+    let plain = request_around("", &cfg).unwrap();
+    for (input, short) in [
+        (r"\b", r"\b"),
+        (r"\f", r"\f"),
+        (r"\r", r"\r"),
+        (r"\u0008", r"\b"),
+        (r"\u000c", r"\f"),
+        (r"\u000d", r"\r"),
+    ] {
+        cfg.max_input_bytes = plain.len() + 2;
+        let got = request_around(input, &cfg).unwrap();
+        assert_eq!(got.len(), plain.len() + 2, "{input} must cost two bytes");
+        let encoded = format!("start{short}end");
+        assert!(
+            got.windows(encoded.len()).any(|w| w == encoded.as_bytes()),
+            "{input} must encode as {short}"
+        );
+        cfg.max_input_bytes = plain.len() + 1;
+        assert_eq!(
+            request_around(input, &cfg),
+            Err("input_byte_limit"),
+            "{input} one byte over the bound"
+        );
+    }
 }
 
 #[test]
