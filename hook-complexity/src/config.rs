@@ -76,7 +76,7 @@ impl Config {
         cfg.validate()?;
         let tail = cfg.tail().map_err(|_| {
             format!(
-                "max_input_bytes must fit the fixed request metadata and a minimum message budget of {MIN_MESSAGES_BYTES} bytes"
+                "max_input_bytes must fit the fixed request metadata and at least {MIN_MESSAGES_BYTES} bytes of messages"
             )
         })?;
         for tier in &mut cfg.tiers {
