@@ -447,9 +447,6 @@ fn read(
         has_tools: false,
         refused: None,
     };
-    if json::exceeds_max_depth(document.as_bytes(), json::MAX_JSON_DEPTH) {
-        return Err(UNSUPPORTED);
-    }
     let mut de = json::Deserializer::from_str(document);
     let parsed = scan
         .at(At::Document)
@@ -528,6 +525,9 @@ fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec
         return Err("incomplete_text_projection");
     }
     let document = std::str::from_utf8(document).map_err(|_| UNSUPPORTED)?;
+    if json::exceeds_max_depth(document.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(UNSUPPORTED);
+    }
     let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
     // The window's encoding is never longer than the document it is read from, so this block does not grow.
     let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
