@@ -55,3 +55,13 @@ settings = "{ not json"
 expect = "config"
 code = "R_CONFIG"
 
+[[open]]
+name = "non-ascii classifier_model exceeding 256 UTF-8 bytes is refused"
+settings = { classifier_model = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé", tiers = [
+  { label = "easy", description = "simple", candidates = ["small"] },
+  { label = "hard", description = "complex", candidates = ["large"] },
+] }
+expect = "config"
+code = "R_CONFIG"
+text = "UTF-8 bytes long"
+
