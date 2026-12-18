@@ -838,3 +838,74 @@ fn positional_array_classifier_response_is_malformed() {
         Some("malformed_result")
     );
 }
+
+#[test]
+fn distinct_tiers_early_short_circuit_still_validates_trailing_candidates() {
+    let cfg = cfg();
+    let tail = cfg.tail().expect("test settings fit the byte limit");
+    let doc = conversation(&[("user", "hello")]);
+    let mut bad_tail = view(0, true, Some(&doc), &[(1, "small"), (2, "large")]);
+    let mut extra = Reply::new();
+    let mut c_tail = Reply::new();
+    c_tail.put(tag::C_MEMBER, &[0xff]).unwrap();
+    extra
+        .put_pod_tail(
+            tag::CANDIDATE,
+            &CandidateRec {
+                index: 3,
+                flags: 0,
+                latency_ms: 0,
+                budget_remaining_micros: 0,
+                error_rate_ppm: 0,
+                breaker: 0,
+                rate_headroom_ppm: 0,
+                latency_p95_ms: 0,
+                weight: 1,
+                available_concurrency: 1,
+            },
+            c_tail.as_bytes(),
+        )
+        .unwrap();
+    bad_tail.extend_from_slice(extra.as_bytes());
+    assert_eq!(
+        crate::routing::prepare(View::new(&bad_tail), &cfg, &tail).err(),
+        Some("view_malformed")
+    );
+
+    let ok = view(
+        0,
+        true,
+        Some(&doc),
+        &[(1, "small"), (2, "large"), (3, "small"), (4, "large")],
+    );
+    assert!(crate::routing::prepare(View::new(ok.as_slice()), &cfg, &tail).is_ok());
+}
+
+#[test]
+fn unparsed_distinguishes_supported_and_unsupported_versions_in_single_parse() {
+    let cfg = cfg();
+    assert_eq!(
+        classify(
+            br#"{"version":"1","source":"jev","schema":"jev-choice-v1"}"#,
+            &cfg
+        )
+        .err(),
+        Some("unsupported_result_schema")
+    );
+    assert_eq!(
+        classify(
+            br#"{"version":1,"source":"jev","schema":"jev-choice-v1","label":123}"#,
+            &cfg
+        )
+        .err(),
+        Some("malformed_result")
+    );
+    assert_eq!(
+        classify(
+            br#"{"version":1,"source":123,"schema":"jev-choice-v1"}"#,
+            &cfg
+        )
+        .err(),
+        Some("malformed_result")
+    );
+}
