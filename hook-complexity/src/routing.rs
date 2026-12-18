@@ -175,7 +175,7 @@ impl<'a> Seen<'a> {
                 Item::Candidate(candidate) if !seen.tools_present() => {
                     if let (Some(cfg), Ok(any)) = (cfg, &mut seen.candidates) {
                         match candidate_member(&candidate) {
-                            Ok(member) => {
+                            Ok(member) if !seen.distinct_tier_masks => {
                                 let mut mask = 0u32;
                                 for (idx, tier) in cfg.tiers.iter().enumerate() {
                                     if tier.names_member(member) {
@@ -192,6 +192,7 @@ impl<'a> Seen<'a> {
                                     Some(_) => {}
                                 }
                             }
+                            Ok(_) => {}
                             Err(()) => seen.candidates = Err("view_malformed"),
                         }
                     }
@@ -265,11 +266,41 @@ enum At {
     Content,
 }
 
+enum RequestSink<'o> {
+    Buffer(&'o mut SecureVec),
+    Count,
+}
+
+struct OutWriter<'o> {
+    sink: RequestSink<'o>,
+    len: usize,
+    limit: usize,
+}
+
+impl OutWriter<'_> {
+    fn remaining(&self) -> usize {
+        self.limit - self.len
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        let next = self
+            .len
+            .checked_add(bytes.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or(())?;
+        if let RequestSink::Buffer(out) = &mut self.sink {
+            out.extend(bytes).map_err(|_| ())?;
+        }
+        self.len = next;
+        Ok(())
+    }
+}
+
 /// What one read of the document keeps. The document is read twice and no message is copied out of it: the
 /// first read finds the last `user` message, the second writes the window that ends there into the request.
-struct Scan<'o> {
-    /// The request and its byte limit (second read only).
-    out: Option<(&'o mut SecureVec, usize)>,
+struct Scan<'a, 'o> {
+    /// The request writer and its byte limit (second read only).
+    out: Option<&'a mut OutWriter<'o>>,
     /// The indices of the messages the request takes.
     window: RangeInclusive<usize>,
     /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
@@ -281,9 +312,9 @@ struct Scan<'o> {
     refused: Option<&'static str>,
 }
 
-impl<'o> Scan<'o> {
+impl<'a, 'o> Scan<'a, 'o> {
     /// The reader for the value at `at`.
-    fn at(&mut self, at: At) -> Reader<'_, 'o> {
+    fn at(&mut self, at: At) -> Reader<'_, 'a, 'o> {
         Reader { at, scan: self }
     }
     fn refuse<E: serde::de::Error>(&mut self, reason: &'static str) -> Result<(), E> {
@@ -295,8 +326,8 @@ impl<'o> Scan<'o> {
         Ok(())
     }
     fn put<E: serde::de::Error>(&mut self, bytes: &[u8]) -> Result<(), E> {
-        if let Some((out, limit)) = self.out.as_mut() {
-            if put_within(out, *limit, bytes).is_err() {
+        if let Some(out) = self.out.as_mut() {
+            if out.put(bytes).is_err() {
                 return self.refuse(TOO_LARGE);
             }
         }
@@ -312,12 +343,12 @@ impl<'o> Scan<'o> {
     }
 }
 
-struct Reader<'s, 'o> {
+struct Reader<'s, 'a, 'o> {
     at: At,
-    scan: &'s mut Scan<'o>,
+    scan: &'s mut Scan<'a, 'o>,
 }
 
-impl<'de> DeserializeSeed<'de> for Reader<'_, '_> {
+impl<'de, 'a, 'o> DeserializeSeed<'de> for Reader<'_, 'a, 'o> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         if matches!(self.at, At::Tools) {
@@ -328,7 +359,7 @@ impl<'de> DeserializeSeed<'de> for Reader<'_, '_> {
     }
 }
 
-impl<'de> Visitor<'de> for Reader<'_, '_> {
+impl<'de, 'a, 'o> Visitor<'de> for Reader<'_, 'a, 'o> {
     type Value = ();
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a conversation document")
@@ -437,12 +468,12 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
             _ => return scan.refuse(UNSUPPORTED),
         };
         // Only the second read writes, and only a message the request takes reaches it here.
-        if let Some((out, limit)) = scan.out.as_ref() {
+        if let Some(out) = scan.out.as_ref() {
             if !asked {
                 return scan.refuse::<E>(UNSUPPORTED);
             }
             // Escaping can only increase the size of the text, which also needs two quotes.
-            if v.len().saturating_add(2) > *limit - out.len() {
+            if v.len().saturating_add(2) > out.remaining() {
                 return scan.refuse(TOO_LARGE);
             }
             string(v, &mut |bytes| scan.put::<E>(bytes))?;
@@ -454,7 +485,7 @@ impl<'de> Visitor<'de> for Reader<'_, '_> {
 /// One read of `document`: the index of its last `user` message, or the reason it cannot be asked about.
 fn read(
     document: &str,
-    out: Option<(&mut SecureVec, usize)>,
+    out: Option<&mut OutWriter<'_>>,
     window: RangeInclusive<usize>,
 ) -> Result<Option<usize>, &'static str> {
     let mut scan = Scan {
@@ -522,15 +553,12 @@ pub(crate) fn string<E>(s: &str, put: &mut impl FnMut(&[u8]) -> Result<(), E>) -
     put(b"\"")
 }
 
-/// Appends `bytes` when the whole stays within `limit`; otherwise leaves `out` as it is.
-fn put_within(out: &mut SecureVec, limit: usize, bytes: &[u8]) -> Result<(), ()> {
-    if out.len().saturating_add(bytes.len()) > limit {
-        return Err(());
-    }
-    out.extend(bytes).map_err(|_| ())
-}
-
-fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec, &'static str> {
+fn build_request(
+    view: &Seen<'_>,
+    cfg: &Config,
+    tail: &[u8],
+    eligible: bool,
+) -> Result<Option<SecureVec>, &'static str> {
     if view.tools_present() {
         return Err(TOOLS_PRESENT);
     }
@@ -548,20 +576,27 @@ fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec
         return Err(UNSUPPORTED);
     }
     let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
-    // The window's encoding is never longer than the document it is read from, so this block does not grow.
-    let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
-    let limit = cfg.max_input_bytes;
-    let mut out = SecureVec::with_capacity(room).map_err(|_| "request_allocation_failed")?;
-    put_within(&mut out, limit, MESSAGES_START).map_err(|_| TOO_LARGE)?;
+    // Skip request buffer allocation for ineligible candidate sets while still checking byte bounds and errors.
+    let mut storage = if eligible {
+        let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
+        Some(SecureVec::with_capacity(room).map_err(|_| "request_allocation_failed")?)
+    } else {
+        None
+    };
+    let mut writer = OutWriter {
+        sink: match storage.as_mut() {
+            Some(buf) => RequestSink::Buffer(buf),
+            None => RequestSink::Count,
+        },
+        len: 0,
+        limit: cfg.max_input_bytes,
+    };
+    writer.put(MESSAGES_START).map_err(|()| TOO_LARGE)?;
     let first = last.saturating_sub(cfg.previous_messages);
-    read(
-        document,
-        Some((&mut out, cfg.max_input_bytes)),
-        first..=last,
-    )?;
-    put_within(&mut out, limit, MESSAGES_END).map_err(|_| TOO_LARGE)?;
-    put_within(&mut out, limit, tail).map_err(|_| TOO_LARGE)?;
-    Ok(out)
+    read(document, Some(&mut writer), first..=last)?;
+    writer.put(MESSAGES_END).map_err(|()| TOO_LARGE)?;
+    writer.put(tail).map_err(|()| TOO_LARGE)?;
+    Ok(storage)
 }
 
 /// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
@@ -574,7 +609,7 @@ pub(crate) fn request(
     tail: &[u8],
 ) -> Result<SecureVec, &'static str> {
     let view = Seen::read(view, None)?;
-    build_request(&view, cfg, tail)
+    build_request(&view, cfg, tail, true).map(|req| req.unwrap_or_default())
 }
 
 /// One pre-dispatch view pass: reads the projection, validates candidates alongside it, builds the child
@@ -586,14 +621,17 @@ pub(crate) fn prepare(
     tail: &[u8],
 ) -> Result<SecureVec, &'static str> {
     let seen = Seen::read(view, Some(cfg))?;
-    let request = build_request(&seen, cfg, tail)?;
+    let eligible = matches!(seen.candidates, Ok(true))
+        && seen.candidate_count >= 2
+        && seen.distinct_tier_masks;
+    let request = build_request(&seen, cfg, tail, eligible)?;
     if !seen.candidates? {
         return Err("no_candidates_match_any_tier");
     }
     if seen.candidate_count < 2 || !seen.distinct_tier_masks {
         return Err("uniform_candidate_tiers");
     }
-    Ok(request)
+    request.ok_or("uniform_candidate_tiers")
 }
 
 /// Whether `version`, `source` and `schema` name an answer schema this hook reads.
@@ -612,25 +650,138 @@ fn supported(version: u32, source: &str, schema: &str) -> bool {
 /// not read is an unsupported schema whatever its other fields, so the log tells a version mismatch apart from a
 /// corrupt answer.
 fn unparsed(bytes: &[u8]) -> &'static str {
+    enum VersionToken {
+        Supported(u32),
+        Other,
+    }
+
+    struct TokenKey(bool);
+
+    impl<'de> Deserialize<'de> for TokenKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl<'de> Visitor<'de> for KeyVisitor {
+                type Value = TokenKey;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a map key")
+                }
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    v: &'de str,
+                ) -> Result<Self::Value, E> {
+                    Ok(TokenKey(json::is_number_token(v)))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(TokenKey(false))
+                }
+            }
+            d.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct NumberLexeme(VersionToken);
+
+    impl<'de> Deserialize<'de> for NumberLexeme {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct LexemeVisitor;
+            impl Visitor<'_> for LexemeVisitor {
+                type Value = NumberLexeme;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a number lexeme")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    let version = match v.parse::<u32>() {
+                        Ok(version) => VersionToken::Supported(version),
+                        Err(_) => VersionToken::Other,
+                    };
+                    Ok(NumberLexeme(version))
+                }
+            }
+            d.deserialize_str(LexemeVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for VersionToken {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct VersionVisitor;
+            impl<'de> Visitor<'de> for VersionVisitor {
+                type Value = VersionToken;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a version value")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(u32::try_from(v).map_or(VersionToken::Other, VersionToken::Supported))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(u32::try_from(v).map_or(VersionToken::Other, VersionToken::Supported))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(VersionToken::Other)
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(VersionToken::Other)
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(VersionToken::Other)
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(VersionToken::Other)
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(VersionToken::Other)
+                }
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    d: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    d.deserialize_any(self)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(VersionToken::Other)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    if let Some(TokenKey(is_number)) = map.next_key::<TokenKey>()? {
+                        if is_number {
+                            let NumberLexeme(version) = map.next_value::<NumberLexeme>()?;
+                            let mut extra = false;
+                            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                                extra = true;
+                            }
+                            if extra {
+                                return Ok(VersionToken::Other);
+                            }
+                            return Ok(version);
+                        }
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    }
+                    Ok(VersionToken::Other)
+                }
+            }
+            d.deserialize_any(VersionVisitor)
+        }
+    }
+
     #[derive(Deserialize)]
-    struct Named<'a, V> {
-        version: V,
+    struct Named<'a> {
+        version: VersionToken,
         #[serde(borrow)]
         source: Cow<'a, str>,
         #[serde(borrow)]
         schema: Cow<'a, str>,
     }
-    if let Ok(named) = json::parse::<Named<'_, u32>>(bytes) {
-        if supported(named.version, &named.source, &named.schema) {
-            return "malformed_result";
-        }
-        return "unsupported_result_schema";
+    match json::parse::<Named<'_>>(bytes) {
+        Ok(named) => match named.version {
+            VersionToken::Supported(version)
+                if supported(version, &named.source, &named.schema) =>
+            {
+                "malformed_result"
+            }
+            VersionToken::Supported(_) | VersionToken::Other => "unsupported_result_schema",
+        },
+        Err(_) => "malformed_result",
     }
-    // A version that is no unsigned integer is never version 1.
-    if json::parse::<Named<'_, IgnoredAny>>(bytes).is_ok() {
-        return "unsupported_result_schema";
-    }
-    "malformed_result"
 }
 
 /// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
