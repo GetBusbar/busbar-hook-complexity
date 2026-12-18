@@ -110,7 +110,10 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
         match (c, look.next(), look.next()) {
             ('\n', _, _) => line += 1,
             ('/', Some('/'), _) => skip_to(&mut chars, &mut line, "\n"),
-            ('/', Some('*'), _) => skip_to(&mut chars, &mut line, "*/"),
+            ('/', Some('*'), _) => {
+                chars.next();
+                skip_block_comment(&mut chars, &mut line);
+            }
             ('"', _, _) => skip_string(&mut chars, &mut line, 0, false),
             ('\'', Some('\\'), _) => skip_to(&mut chars, &mut line, "'"),
             ('\'', Some(_), Some('\'')) => {
@@ -149,6 +152,24 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// Past the matching `*/` of an already-opened block comment (tracking nested `/* ... */` pairs).
+fn skip_block_comment(chars: &mut Chars<'_>, line: &mut usize) {
+    let mut depth = 1usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => *line += 1,
+            '/' if chars.next_if_eq(&'*').is_some() => depth += 1,
+            '*' if chars.next_if_eq(&'/').is_some() => {
+                depth -= 1;
+                if depth == 0 {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Past the next `end` (counting lines).
 fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
@@ -222,6 +243,7 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
     let ignored = concat!(
         "// busbar_plugin_sdk::records::Reply\n",
         "/* busbar_plugin_sdk::hook::tag\n",
+        "   /* nested /* deeper */ busbar_plugin_sdk::records::Reply */\n",
         "   busbar_plugin_sdk::Call */\n",
         "const S: &str = \"busbar_plugin_sdk::records::Reply\";\n",
         "const ESC: &str = \"a \\\" busbar_plugin_sdk::wire::x \\\" b\";\n",
@@ -237,6 +259,8 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
         "use busbar_plugin_sdk::ffi::Version;\n",
         "const RAW_SLASH: &str = r\"\\\";\n",
         "use busbar_plugin_sdk::{Call, hook::{tag, View}, secret::tag};\n",
+        "/* outer /* inner */ busbar_plugin_sdk::records::Reply */\n",
+        "use busbar_plugin_sdk::wire::After;\n",
     );
     assert_eq!(
         scan(detected),
@@ -246,6 +270,7 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
             (6, "busbar_plugin_sdk::Call".to_owned()),
             (6, "busbar_plugin_sdk::hook::tag".to_owned()),
             (6, "busbar_plugin_sdk::secret::tag".to_owned()),
+            (8, "busbar_plugin_sdk::wire".to_owned()),
         ]
     );
 }
