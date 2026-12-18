@@ -12,16 +12,15 @@ Thanks for your interest in improving `busbar-hook-complexity`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `hook-complexity/` holds the plugin's logic and `hook-complexity-plugin/` is the thin `cdylib` that packages it as a droppable `kind: hook` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `hook-complexity/` holds the plugin's logic and `hook-complexity-plugin/` is the thin `cdylib` that packages it as a droppable `kind: hook` plugin. `busbar` itself is a git dependency selecting the symbolic tag in `.busbar-ref` (`engine-green` in `Cargo.toml`), while the exact resolved SDK commit is pinned in `Cargo.lock` (`busbar-plugin-sdk`). The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
-at the pin); change them there, not here.
+at the resolved SDK commit); change them there, not here.
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
+Internal CI tests against the symbolic tag in `.busbar-ref` (resolved to the locked SDK commit in `Cargo.lock`). It runs formatting,
 strict Clippy, dependency checks, this repository's Rust tests against the linked door (`PLUGIN`)
 and wire golden transcript, and the conformance suite (`testing/conformance/cases.toml`) against
 the freshly built `cdylib` (`BUSBAR_PLUGIN_CDYLIB`).
@@ -31,7 +30,7 @@ cases that distinguish a refused input or failed operation from success. There i
 script or generated host adapter. Configure any real service backends and existing test-only
 features in this repository's registry entry; test-image features do not change production builds.
 
-The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the pin;
+The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the resolved SDK commit;
 this does not make the two complete dependency graphs or every resolved version identical.
 
 ## Before you open a pull request
