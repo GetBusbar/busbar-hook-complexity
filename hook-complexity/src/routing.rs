@@ -655,6 +655,52 @@ fn unparsed(bytes: &[u8]) -> &'static str {
         Other,
     }
 
+    struct TokenKey(bool);
+
+    impl<'de> Deserialize<'de> for TokenKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl<'de> Visitor<'de> for KeyVisitor {
+                type Value = TokenKey;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a map key")
+                }
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    v: &'de str,
+                ) -> Result<Self::Value, E> {
+                    Ok(TokenKey(json::is_number_token(v)))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(TokenKey(false))
+                }
+            }
+            d.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct NumberLexeme(VersionToken);
+
+    impl<'de> Deserialize<'de> for NumberLexeme {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct LexemeVisitor;
+            impl Visitor<'_> for LexemeVisitor {
+                type Value = NumberLexeme;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a number lexeme")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    let version = match v.parse::<u32>() {
+                        Ok(version) => VersionToken::Supported(version),
+                        Err(_) => VersionToken::Other,
+                    };
+                    Ok(NumberLexeme(version))
+                }
+            }
+            d.deserialize_str(LexemeVisitor)
+        }
+    }
+
     impl<'de> Deserialize<'de> for VersionToken {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             struct VersionVisitor;
@@ -695,7 +741,21 @@ fn unparsed(bytes: &[u8]) -> &'static str {
                     Ok(VersionToken::Other)
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    if let Some(TokenKey(is_number)) = map.next_key::<TokenKey>()? {
+                        if is_number {
+                            let NumberLexeme(version) = map.next_value::<NumberLexeme>()?;
+                            let mut extra = false;
+                            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                                extra = true;
+                            }
+                            if extra {
+                                return Ok(VersionToken::Other);
+                            }
+                            return Ok(version);
+                        }
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    }
                     Ok(VersionToken::Other)
                 }
             }
