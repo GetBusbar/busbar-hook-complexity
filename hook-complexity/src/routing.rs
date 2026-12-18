@@ -128,6 +128,9 @@ struct Seen<'a> {
     content_type: Option<&'a str>,
     content: Option<&'a [u8]>,
     candidates: Result<bool, &'static str>,
+    candidate_count: usize,
+    first_tier_mask: Option<u32>,
+    distinct_tier_masks: bool,
 }
 
 impl<'a> Seen<'a> {
@@ -143,6 +146,9 @@ impl<'a> Seen<'a> {
             content_type: None,
             content: None,
             candidates: Ok(false),
+            candidate_count: 0,
+            first_tier_mask: None,
+            distinct_tier_masks: false,
         };
         for item in view.items() {
             match item.map_err(|_| "view_malformed")? {
@@ -170,8 +176,21 @@ impl<'a> Seen<'a> {
                     if let (Some(cfg), Ok(any)) = (cfg, &mut seen.candidates) {
                         match candidate_member(&candidate) {
                             Ok(member) => {
-                                *any =
-                                    *any || cfg.tiers.iter().any(|tier| tier.names_member(member));
+                                let mut mask = 0u32;
+                                for (idx, tier) in cfg.tiers.iter().enumerate() {
+                                    if tier.names_member(member) {
+                                        mask |= 1u32 << idx;
+                                    }
+                                }
+                                *any = *any || mask != 0;
+                                seen.candidate_count += 1;
+                                match seen.first_tier_mask {
+                                    None => seen.first_tier_mask = Some(mask),
+                                    Some(first) if first != mask => {
+                                        seen.distinct_tier_masks = true;
+                                    }
+                                    Some(_) => {}
+                                }
                             }
                             Err(()) => seen.candidates = Err("view_malformed"),
                         }
@@ -532,7 +551,7 @@ fn build_request(view: &Seen<'_>, cfg: &Config, tail: &[u8]) -> Result<SecureVec
     // The window's encoding is never longer than the document it is read from, so this block does not grow.
     let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
     let limit = cfg.max_input_bytes;
-    let mut out = SecureVec::with_capacity(room).map_err(|_| TOO_LARGE)?;
+    let mut out = SecureVec::with_capacity(room).map_err(|_| "request_allocation_failed")?;
     put_within(&mut out, limit, MESSAGES_START).map_err(|_| TOO_LARGE)?;
     let first = last.saturating_sub(cfg.previous_messages);
     read(
@@ -570,6 +589,9 @@ pub(crate) fn prepare(
     let request = build_request(&seen, cfg, tail)?;
     if !seen.candidates? {
         return Err("no_candidates_match_any_tier");
+    }
+    if seen.candidate_count < 2 || !seen.distinct_tier_masks {
+        return Err("uniform_candidate_tiers");
     }
     Ok(request)
 }
@@ -613,6 +635,9 @@ fn unparsed(bytes: &[u8]) -> &'static str {
 
 /// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
 pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("malformed_result");
+    }
     let value: Classification<'_> = json::parse(bytes).map_err(|_| unparsed(bytes))?;
     if !supported(value.version, &value.source, &value.schema) {
         return Err("unsupported_result_schema");

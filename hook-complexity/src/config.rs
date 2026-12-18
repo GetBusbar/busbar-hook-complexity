@@ -4,19 +4,105 @@
 use crate::routing::{string, MIN_MESSAGES_BYTES};
 use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::typed::Full;
-use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub(crate) const MAX_TIERS: usize = 32;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Tier {
     pub label: String,
     pub description: String,
-    #[serde(default)]
     pub examples: Vec<String>,
     candidates: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Tier {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        enum Field {
+            Label,
+            Description,
+            Examples,
+            Candidates,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("`label`, `description`, `examples`, or `candidates`")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                        match v {
+                            "label" => Ok(Field::Label),
+                            "description" => Ok(Field::Description),
+                            "examples" => Ok(Field::Examples),
+                            "candidates" => Ok(Field::Candidates),
+                            _ => Err(de::Error::unknown_field(
+                                v,
+                                &["label", "description", "examples", "candidates"],
+                            )),
+                        }
+                    }
+                }
+                d.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct TierVisitor;
+        impl<'de> Visitor<'de> for TierVisitor {
+            type Value = Tier;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tier object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tier, A::Error> {
+                let mut label = None;
+                let mut description = None;
+                let mut examples = None;
+                let mut candidates = None;
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::Label => {
+                            if label.is_some() {
+                                return Err(de::Error::duplicate_field("label"));
+                            }
+                            label = Some(map.next_value()?);
+                        }
+                        Field::Description => {
+                            if description.is_some() {
+                                return Err(de::Error::duplicate_field("description"));
+                            }
+                            description = Some(map.next_value()?);
+                        }
+                        Field::Examples => {
+                            if examples.is_some() {
+                                return Err(de::Error::duplicate_field("examples"));
+                            }
+                            examples = Some(map.next_value()?);
+                        }
+                        Field::Candidates => {
+                            if candidates.is_some() {
+                                return Err(de::Error::duplicate_field("candidates"));
+                            }
+                            candidates = Some(map.next_value()?);
+                        }
+                    }
+                }
+                Ok(Tier {
+                    label: label.ok_or_else(|| de::Error::missing_field("label"))?,
+                    description: description
+                        .ok_or_else(|| de::Error::missing_field("description"))?,
+                    examples: examples.unwrap_or_default(),
+                    candidates: candidates.ok_or_else(|| de::Error::missing_field("candidates"))?,
+                })
+            }
+        }
+
+        d.deserialize_map(TierVisitor)
+    }
 }
 
 impl Tier {
@@ -27,18 +113,56 @@ impl Tier {
             .is_ok()
     }
 }
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub(crate) enum MissingConfidence {
     #[default]
     Abstain,
     Accept,
 }
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+
+impl<'de> Deserialize<'de> for MissingConfidence {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct EnumVisitor;
+        impl Visitor<'_> for EnumVisitor {
+            type Value = MissingConfidence;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`abstain` or `accept`")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<MissingConfidence, E> {
+                match v {
+                    "abstain" => Ok(MissingConfidence::Abstain),
+                    "accept" => Ok(MissingConfidence::Accept),
+                    _ => Err(de::Error::unknown_variant(v, &["abstain", "accept"])),
+                }
+            }
+        }
+        d.deserialize_str(EnumVisitor)
+    }
+}
+
+#[derive(Default)]
 enum Mode {
     #[default]
     Prefer,
+}
+
+impl<'de> Deserialize<'de> for Mode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+        impl Visitor<'_> for ModeVisitor {
+            type Value = Mode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`prefer`")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Mode, E> {
+                match v {
+                    "prefer" => Ok(Mode::Prefer),
+                    _ => Err(de::Error::unknown_variant(v, &["prefer"])),
+                }
+            }
+        }
+        d.deserialize_str(ModeVisitor)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

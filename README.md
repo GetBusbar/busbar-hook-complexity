@@ -151,7 +151,9 @@ Every decision failure abstains, so core's default order applies. The one except
 | `unsupported_message_projection` | The document is malformed, too deeply nested or structurally invalid, or a windowed message is unsupported. |
 | `missing_user_request` | The document has no `user` message. |
 | `input_byte_limit` | The serialized child request would exceed `max_input_bytes`. |
+| `request_allocation_failed` | Allocation of the child request buffer failed. |
 | `no_candidates_match_any_tier` | No candidate matches any configured tier (checked before any child request). |
+| `uniform_candidate_tiers` | Fewer than two candidates exist or all candidates share identical tier membership, so classification cannot change routing order (checked before any child request). |
 | `child_refused_or_timed_out` | The CHILD step was denied, over limit, timed out or unavailable. |
 | `classifier_unavailable` | The child route returned a status other than `200`. |
 | `unsupported_result_schema` | The answer's `version`, `source` and `schema` are readable but are not a supported combination. This applies whatever the answer's other fields are. |
