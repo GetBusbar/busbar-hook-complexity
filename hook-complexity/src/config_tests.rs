@@ -367,3 +367,19 @@ fn non_object_settings_including_positional_arrays_are_refused() {
         assert!(refused(bad), "non-object settings must be refused: {bad}");
     }
 }
+
+#[test]
+fn nested_tier_arrays_and_externally_tagged_enum_objects_are_refused() {
+    let positional_tiers = r#"{"classifier_model":"classifier","tiers":[["easy","simple",[],["small"]],["hard","complex",[],["large"]]]}"#;
+    for bad in [
+        positional_tiers,
+        &with(r#""missing_confidence":{"abstain":null}"#),
+        &with(r#""missing_confidence":{"accept":null}"#),
+        &with(r#""mode":{"prefer":null}"#),
+    ] {
+        assert!(
+            refused(bad),
+            "non-schema nested representation must be refused: {bad}"
+        );
+    }
+}
