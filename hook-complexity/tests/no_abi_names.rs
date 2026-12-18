@@ -111,7 +111,7 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('\n', _, _) => line += 1,
             ('/', Some('/'), _) => skip_to(&mut chars, &mut line, "\n"),
             ('/', Some('*'), _) => skip_to(&mut chars, &mut line, "*/"),
-            ('"', _, _) => skip_string(&mut chars, &mut line, 0),
+            ('"', _, _) => skip_string(&mut chars, &mut line, 0, false),
             ('\'', Some('\\'), _) => skip_to(&mut chars, &mut line, "'"),
             ('\'', Some(_), Some('\'')) => {
                 chars.nth(1);
@@ -134,7 +134,7 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                         hashes += 1;
                     }
                     chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
+                    skip_string(&mut chars, &mut line, hashes, true);
                     continue;
                 }
                 out.push((line, Tok::Word(word)));
@@ -162,11 +162,13 @@ fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
 }
 
 /// Past a string literal's closing quote (and `hashes` `#` for a raw one), counting lines.
-fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
+fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize, raw: bool) {
     while let Some(c) = chars.next() {
         match c {
-            '\\' if hashes == 0 => {
-                chars.next();
+            '\\' if !raw => {
+                if chars.next() == Some('\n') {
+                    *line += 1;
+                }
             }
             '\n' => *line += 1,
             '"' if (0..hashes).all(|_| chars.next_if_eq(&'#').is_some()) => return,
@@ -208,5 +210,36 @@ fn the_source_names_no_sdk_wire_path() {
         found.is_empty(),
         "the typed interface hides the wire:\n{}",
         found.join("\n")
+    );
+}
+
+#[test]
+fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignores_comments_and_strings(
+) {
+    let ignored = concat!(
+        "// busbar_plugin_sdk::records::Reply\n",
+        "/* busbar_plugin_sdk::hook::tag\n",
+        "   busbar_plugin_sdk::Call */\n",
+        "const S: &str = \"busbar_plugin_sdk::records::Reply\";\n",
+        "const ESC: &str = \"a \\\" busbar_plugin_sdk::wire::x \\\" b\";\n",
+        "const RAW: &str = r#\"busbar_plugin_sdk::secret::tag\"#;\n",
+        "use busbar_plugin_sdk::typed::hook::View;\n",
+    );
+    assert_eq!(scan(ignored), Vec::<(usize, String)>::new());
+
+    let detected = concat!(
+        "const SLASH: &[u8] = br\"\\\";\n",
+        "use busbar_plugin_sdk::records::Reply;\n",
+        "const RAW_SLASH: &str = r\"\\\";\n",
+        "use busbar_plugin_sdk::{Call, hook::{tag, View}, secret::tag};\n",
+    );
+    assert_eq!(
+        scan(detected),
+        vec![
+            (2, "busbar_plugin_sdk::records".to_owned()),
+            (4, "busbar_plugin_sdk::Call".to_owned()),
+            (4, "busbar_plugin_sdk::hook::tag".to_owned()),
+            (4, "busbar_plugin_sdk::secret::tag".to_owned()),
+        ]
     );
 }
