@@ -504,3 +504,24 @@ fn admitted_decision_reads_the_view_once_before_dispatch_and_preserves_precedenc
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert!(child.asked.lock().unwrap().is_empty());
 }
+
+#[test]
+fn uniform_and_single_candidate_views_skip_billable_classifier_dispatch() {
+    let doc = conversation(&[("user", "latest")]);
+    for candidates in [
+        &[(9, "small")][..],
+        &[(9, "small"), (2, "small")][..],
+        &[(9, "small"), (2, "not-authorized")][..],
+    ] {
+        let child = Scripted::answering(EASY);
+        let bytes = view(0, true, Some(&doc), candidates);
+        let (answer, polls) = run(&child, bytes.as_slice());
+        assert_eq!(answer.abstained, Some("uniform_candidate_tiers"));
+        assert_eq!(order_of(&answer), None);
+        assert_eq!(polls, 1);
+        assert!(
+            child.asked.lock().unwrap().is_empty(),
+            "uniform candidate set must not invoke child: {candidates:?}"
+        );
+    }
+}
