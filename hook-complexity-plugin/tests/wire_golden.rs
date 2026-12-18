@@ -408,3 +408,62 @@ fn the_wire_is_the_recorded_golden() {
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
+
+#[test]
+fn mixed_tier_wire_records_two_index_order() {
+    let standard = convo(&[
+        ("user", "old"),
+        ("assistant", "context"),
+        ("user", "latest"),
+        ("assistant", "after"),
+    ]);
+    let mixed = view(
+        "0",
+        "1",
+        Some(&standard),
+        &[(1, "small"), (3, "large"), (8, "small")],
+    );
+    let wire = golden::hook(
+        &busbar_hook_complexity::PLUGIN,
+        SETTINGS.as_bytes(),
+        &[(wire::POINT_ROUTE, mixed.as_bytes())],
+        |_| answers()[0].clone(),
+    );
+    assert!(
+        wire.contains(
+            "\non_io.0.1 0 1001000008000000020000000000000011010000080000000100000008000000\n"
+        ),
+        "expected two-index ORDER [1, 8] in wire:\n{wire}"
+    );
+}
+
+#[test]
+fn out_lease_accepts_max_capacity_buffer() {
+    use busbar_plugin_sdk::ffi::host::OutLease;
+    use busbar_plugin_sdk::ffi::image::Admitted;
+    use busbar_plugin_sdk::host::Host;
+    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+    use busbar_plugin_sdk::types::Status;
+
+    struct DummyCrypto;
+    impl HostCrypto for DummyCrypto {
+        fn crypto(_: &Req<'_>) -> CryptoOut {
+            CryptoOut::written(0, |_| Err(1))
+        }
+        fn random(_: &mut [u8]) -> Result<(), u32> {
+            Err(1)
+        }
+        fn hmac_sha256_parts(_: &[u8], _: &[&[u8]]) -> Result<[u8; 32], u32> {
+            Err(1)
+        }
+        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
+            Err(1)
+        }
+    }
+    static TEST_HOST: Host = host::<DummyCrypto>();
+    let image = Admitted::linked(&busbar_hook_complexity::PLUGIN).expect("a linked image");
+    let mut lease = OutLease::new(vec![0; golden::MAX_OUT], golden::MAX_OUT).expect("max lease");
+    assert_eq!(image.describe(&TEST_HOST, &mut lease), Status::OK);
+    let (_, len) = lease.into_buf();
+    assert!(len > 0);
+}

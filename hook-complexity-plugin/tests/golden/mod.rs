@@ -6,6 +6,7 @@
 //! answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal transcripts are identical wire bytes.
 //! NEEDs are answered by the caller (`need_res` builds one answer); each step is recorded.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
@@ -37,19 +38,31 @@ impl HostCrypto for NoCrypto {
 
 static HOST: Host = host::<NoCrypto>();
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
-const MAX_OUT: usize = 16 << 20;
+/// The answer block ceiling every crossing stays within (16 MiB, the reply cap).
+pub(crate) const MAX_OUT: usize = 16 << 20;
+const INITIAL_OUT: usize = 32 << 10;
+
+thread_local! {
+    static REUSED_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// One crossing, recorded as a line. Returns its answer bytes.
 fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> Vec<u8> {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
+    let mut buf = REUSED_OUT.with(|cell| cell.take());
+    if buf.is_empty() {
+        buf.resize(INITIAL_OUT, 0);
+    }
+    let mut lease = OutLease::new(buf, MAX_OUT).expect("an out lease");
     let status = f(&mut lease);
-    let bytes = lease.with_answer(<[u8]>::to_vec);
+    let (buf, len) = lease.into_buf();
+    let answer = &buf[..len];
+    let bytes = answer.to_vec();
     let _ = write!(log, "{label} {} ", status.0);
-    for b in &recorded(label, &bytes) {
+    for b in &recorded(label, answer) {
         let _ = write!(log, "{b:02x}");
     }
     log.push('\n');
+    REUSED_OUT.with(|cell| *cell.borrow_mut() = buf);
     bytes
 }
 
