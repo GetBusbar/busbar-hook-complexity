@@ -828,3 +828,13 @@ fn deeply_nested_request_document_abstains_without_recursing() {
     let bytes = view(0, true, Some(&document), &[]);
     assert_eq!(payload(&bytes, &cfg), Err("unsupported_message_projection"));
 }
+
+#[test]
+fn positional_array_classifier_response_is_malformed() {
+    let cfg = cfg();
+    let positional = r#"[1,"easy",0.95,null,"jev","jev-choice-v1"]"#;
+    assert_eq!(
+        classify(positional.as_bytes(), &cfg).err(),
+        Some("malformed_result")
+    );
+}
