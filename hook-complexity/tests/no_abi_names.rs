@@ -129,13 +129,16 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                     word.push(c);
                 }
                 if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                    let mut look = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while look.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes, true);
-                    continue;
+                    if look.next() == Some('"') {
+                        chars = look;
+                        skip_string(&mut chars, &mut line, hashes, true);
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -230,6 +233,8 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
     let detected = concat!(
         "const SLASH: &[u8] = br\"\\\";\n",
         "use busbar_plugin_sdk::records::Reply;\n",
+        "let r#type = 1;\n",
+        "use busbar_plugin_sdk::ffi::Version;\n",
         "const RAW_SLASH: &str = r\"\\\";\n",
         "use busbar_plugin_sdk::{Call, hook::{tag, View}, secret::tag};\n",
     );
@@ -237,9 +242,10 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
         scan(detected),
         vec![
             (2, "busbar_plugin_sdk::records".to_owned()),
-            (4, "busbar_plugin_sdk::Call".to_owned()),
-            (4, "busbar_plugin_sdk::hook::tag".to_owned()),
-            (4, "busbar_plugin_sdk::secret::tag".to_owned()),
+            (4, "busbar_plugin_sdk::ffi".to_owned()),
+            (6, "busbar_plugin_sdk::Call".to_owned()),
+            (6, "busbar_plugin_sdk::hook::tag".to_owned()),
+            (6, "busbar_plugin_sdk::secret::tag".to_owned()),
         ]
     );
 }
