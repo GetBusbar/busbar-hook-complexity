@@ -226,7 +226,7 @@ fn the_request_size_limit_takes_precedence_over_a_disjoint_candidate_set() {
 
 #[test]
 fn default_max_input_bytes_admits_16384_refuses_16385_and_matches_schema() {
-    use busbar_plugin_sdk::json::{self, JsonValueTrait as _};
+    use busbar_plugin_sdk::json;
 
     let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
     assert_eq!(cfg.max_input_bytes, 16_384);
