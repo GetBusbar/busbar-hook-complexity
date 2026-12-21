@@ -307,7 +307,7 @@ fn the_only_mode_is_prefer() {
 
 #[test]
 fn settings_schema_publishes_unsigned_integer_token_profile_matching_open() {
-    use busbar_plugin_sdk::json::{self, JsonValueTrait as _};
+    use busbar_plugin_sdk::json;
 
     for bad in [
         with(r#""previous_messages":1.0"#),
