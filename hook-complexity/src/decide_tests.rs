@@ -14,7 +14,6 @@ use std::pin::{pin, Pin};
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
-/// Polls `f` to completion on this thread and counts the polls.
 fn block_on<T>(f: impl Future<Output = T>) -> (T, usize) {
     let mut f = pin!(f);
     let mut cx = Context::from_waker(Waker::noop());
@@ -27,7 +26,6 @@ fn block_on<T>(f: impl Future<Output = T>) -> (T, usize) {
     }
 }
 
-/// Pending once, then ready: a child that parks the call and resumes it.
 struct Park(bool);
 impl Future for Park {
     type Output = ();
@@ -41,8 +39,6 @@ impl Future for Park {
     }
 }
 
-/// A scripted core CHILD step: answers `reply` (the child route's status and body, or the Need error) after one
-/// park and keeps every payload it was asked.
 struct Scripted {
     reply: Result<(u16, Vec<u8>), NeedErr>,
     asked: Mutex<Vec<Vec<u8>>>,
@@ -301,8 +297,6 @@ fn a_refusal_or_a_bad_answer_abstains_and_a_bad_request_never_reaches_the_child(
     assert!(never.asked.lock().unwrap().is_empty());
 }
 
-/// Only a 200 from the child route is a classification: an easy body under any other status never routes to
-/// the small member.
 #[test]
 fn the_hook_decides_only_on_a_200_child_answer() {
     for status in [201, 204, 400, 429, 500, 503] {
@@ -317,8 +311,6 @@ fn the_hook_decides_only_on_a_200_child_answer() {
     }
 }
 
-/// A host whose binding carries no `child_dispatch` grant answers DENIED: the hook abstains with the VERDICT
-/// alone and orders nothing.
 #[test]
 fn a_host_with_no_child_grant_decides_nothing() {
     let (answer, polls) = run(&Scripted::failing(NeedErr::Denied), standard().as_slice());
@@ -327,7 +319,6 @@ fn a_host_with_no_child_grant_decides_nothing() {
     assert_eq!(polls, 2, "parked once at the child, resumed once");
 }
 
-/// Runs the hook under custom settings (the operator's own tier mapping).
 fn run_with<C: Child>(settings: &str, child: &C, view: impl ViewBytes) -> Answer {
     let (cfg, tail) = Config::parse(settings.as_bytes()).unwrap();
     let mut answer = Answer::default();
@@ -337,8 +328,6 @@ fn run_with<C: Child>(settings: &str, child: &C, view: impl ViewBytes) -> Answer
     answer
 }
 
-/// The mapping is the operator's: with the two classes mapped to the opposite members from the default, the
-/// preferred tier follows the class the classifier named, not a fixed label.
 #[test]
 fn promise_complexity_classification_prefers_the_operator_mapped_tier_swapped_mapping() {
     let swapped = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["large"]},{"label":"hard","description":"complex","candidates":["small"]}]}"#;
@@ -365,8 +354,6 @@ fn promise_complexity_classification_prefers_the_operator_mapped_tier_swapped_ma
     );
 }
 
-/// Classification covers the request: each class maps to its own tier, and the classifier is told the
-/// configured classes (labels and descriptions) so the answer is a class of this operator's mapping.
 #[test]
 fn promise_complexity_classification_each_class_maps_to_its_own_tier_classes_sent_to_classifier() {
     let child = Scripted::answering(EASY);
@@ -380,9 +367,7 @@ fn promise_complexity_classification_each_class_maps_to_its_own_tier_classes_sen
     );
 }
 
-/// A child as core serves it under one parent unit (`hook_child::ChildSlot`): the first ask runs the route and
-/// its outcome stands for every later ask of the same unit, retries and failover included. `route_runs` counts
-/// the times the classifier route is actually run; `live` is the answer a re-run would get.
+/// Stub child that caches its first response to simulate per-unit memoization across failover.
 struct Memoised {
     first: Mutex<Option<(u16, String)>>,
     live: Mutex<(u16, String)>,
@@ -411,10 +396,6 @@ impl Child for Memoised {
     }
 }
 
-/// The child is memoised across failover: when the walk fails over and the hook is asked again for the same
-/// parent unit, the hook asks with the byte-identical request (so core's one-child-per-unit slot answers it),
-/// reaches the same decision even though a re-run of the classifier would say otherwise, and the classifier
-/// route is run once. The hook keeps no state of its own that could make the second decision differ.
 #[test]
 fn the_child_is_memoised_across_failover_one_route_run_and_one_decision() {
     let child = Memoised {

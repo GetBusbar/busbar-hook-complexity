@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open under valid and refused settings, every `on_io` over typical, empty and malformed
-//! views at every point, and each answer the CHILD step can give) was recorded from the image before its port to the
-//! typed interface, and the image must answer exactly it. A changed byte fails here with the transcript.
+//! Verifies every plugin wire crossing matches `wire_golden.txt` byte for byte.
 
 mod golden;
 
@@ -29,7 +26,6 @@ fn head(index: u32) -> CandidateRec {
     }
 }
 
-/// A view: the projection fields, the content, then one CANDIDATE per `(index, member)`.
 fn view(
     tools: &str,
     complete: &str,
@@ -65,7 +61,6 @@ fn convo(messages: &[(&str, &str)]) -> String {
 
 const TWO: [(u32, &str); 2] = [(9, "small"), (2, "large")];
 
-/// Every shape of view the plugin is called with.
 fn views() -> Vec<(u32, Vec<u8>)> {
     let standard = convo(&[
         ("user", "old"),
@@ -129,7 +124,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
                 ("assistant", "4"),
             ])),
         ),
-        // The projection around the content.
         (route, view("0", "1", None, &TWO).as_bytes().to_vec()),
         (
             route,
@@ -176,7 +170,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
             .to_vec(),
         ),
     ];
-    // Duplicate and conflicting fields, a second content, another content type.
     let mut dup = view("0", "1", Some(&standard), &TWO);
     dup.put_pair(tag::P_FIELD, "tool_count", b"0").unwrap();
     out.push((route, dup.as_bytes().to_vec()));
@@ -207,7 +200,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
     other_field.put_pair(tag::P_FIELD, "other", b"zz").unwrap();
     other_field.put_fact(wire::S_ATTEMPT, 2).unwrap();
     out.push((route, other_field.as_bytes().to_vec()));
-    // A candidate with two members, none, bad text, and a bad frame.
     for nested in [
         vec![("m", "small"), ("m", "small")],
         vec![("p", "provider")],
@@ -258,7 +250,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
         .unwrap();
     bad_utf8_doc.put(tag::CONTENT, &[b'{', 0xff, b'}']).unwrap();
     out.push((route, bad_utf8_doc.as_bytes().to_vec()));
-    // The other points and an unknown one: no opinion.
     for point in [wire::POINT_REWRITE, wire::POINT_NOTIFY, 9] {
         out.push((point, ok(&standard)));
         out.push((point, Vec::new()));
@@ -266,7 +257,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
     out
 }
 
-/// Settings core can bind.
 fn settings() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = vec![SETTINGS.as_bytes().to_vec()];
     for (from, to) in [
@@ -303,7 +293,6 @@ fn settings() -> Vec<Vec<u8>> {
     out
 }
 
-/// The classifier answers the CHILD step can give: a body under a route status, or a step that failed.
 fn answers() -> Vec<Vec<u8>> {
     let choice = |label: &str, confidence: &str| {
         format!(
@@ -371,7 +360,6 @@ fn the_wire_is_the_recorded_golden() {
     let views = views();
     let calls: Vec<(u32, &[u8])> = views.iter().map(|(p, v)| (*p, v.as_slice())).collect();
     let mut wire = String::new();
-    // Every settings document is described, checked and opened; the refused ones stop there.
     for settings in settings() {
         wire.push_str("# settings ");
         wire.push_str(&String::from_utf8_lossy(&settings));
@@ -380,7 +368,7 @@ fn the_wire_is_the_recorded_golden() {
             Vec::new()
         });
     }
-    // Every view under the first two answers, and the views that reach the child under every answer.
+    // Run all views for the first two answers, and only child-reaching views for the rest.
     let few: Vec<(u32, &[u8])> = [0, 1, 7, 24, 25].iter().map(|&n| calls[n]).collect();
     for (n, answer) in answers().iter().enumerate() {
         wire.push_str("# child answer ");
@@ -394,7 +382,7 @@ fn the_wire_is_the_recorded_golden() {
             |_| answer.clone(),
         );
     }
-    // The other settings under one answer, for the window and the byte limit.
+    // Vary window and byte-limit settings under one answer.
     for settings in settings().iter().skip(1).take(4) {
         wire.push_str("# window ");
         wire.push_str(&String::from_utf8_lossy(settings));

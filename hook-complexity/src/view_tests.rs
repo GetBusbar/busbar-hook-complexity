@@ -84,8 +84,7 @@ fn tool_bearing_views_skip_candidate_inspection_while_keeping_outer_validation()
     let (cfg, tail) = Config::parse(SETTINGS.as_bytes()).unwrap();
     let doc = conversation(&[("user", "latest")]);
 
-    // When tool_count != 0 appears before candidates, candidate inspection is skipped so
-    // Seen::read does not scan candidate parts or search tiers.
+    // Non-zero tool_count before candidates skips candidate inspection.
     let tool_count_view = view(1, true, Some(&doc), &[(9, "small"), (2, "large")]);
     let seen = Seen::read(View::new(&tool_count_view), Some(&cfg)).unwrap();
     assert_eq!(seen.candidates, Ok(false));
@@ -94,8 +93,7 @@ fn tool_bearing_views_skip_candidate_inspection_while_keeping_outer_validation()
         Some("unsupported_tool_projection")
     );
 
-    // When has_tools != 0 appears before a candidate with a malformed nested tail, nested
-    // candidate parts are skipped and tool abstention is still returned.
+    // Non-zero has_tools before a malformed candidate skips nested candidate parsing.
     let head = CandidateRec {
         index: 9,
         flags: 0,

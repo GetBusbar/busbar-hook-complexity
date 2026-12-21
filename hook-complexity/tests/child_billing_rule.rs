@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The child is billed to the caller by core, never by this hook (RULES section 2: only core prices, holds and
-//! settles; plugins ledge). The hook's one billing-relevant act is the CHILD step naming only the payload: core
-//! picks the plane, route, member and credential from the grant and bills the parent's caller. So the
-//! production source asks no other Need and carries no pricing, hold, settle, ledger or budget vocabulary.
+//! Enforces that this hook never references billing concepts and only dispatches the CHILD need.
 
 use std::fs;
 use std::path::Path;
@@ -42,8 +39,6 @@ fn walk_rs(dir: &Path, root: &Path, out: &mut Vec<(String, usize, String)>) {
     }
 }
 
-/// Every production source line across both `hook-complexity/src` and `hook-complexity-plugin/src`
-/// (recursively; comment lines, `*tests.rs` and the `src/tests/` fixtures skipped).
 fn production_lines() -> Vec<(String, usize, String)> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = crate_dir.parent().unwrap();
@@ -58,9 +53,6 @@ fn production_lines() -> Vec<(String, usize, String)> {
     out
 }
 
-/// The lowercased identifier segments of a line: runs of alphanumerics, cut at every other character
-/// (`_` included) and at each lowercase-to-uppercase boundary, so `price_micros`, `SettleChild` and
-/// `HOLD_ID` all yield their billing word.
 fn segments(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -85,7 +77,6 @@ fn segments(line: &str) -> Vec<String> {
     out
 }
 
-/// The first billing word a line names as a whole identifier segment, if any.
 fn billing_word(line: &str) -> Option<&'static str> {
     segments(line).iter().find_map(|segment| {
         BILLING_WORDS

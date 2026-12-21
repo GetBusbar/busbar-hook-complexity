@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder (test code; the engine's busbar-plugin-test `golden`, which this repository does not
-//! link): drives this plugin's linked image through its real entries, the crossings core makes, and records every
-//! answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal transcripts are identical wire bytes.
-//! NEEDs are answered by the caller (`need_res` builds one answer); each step is recorded.
+//! Wire golden recorder: drives the linked plugin image through its host crossings
+//! and logs each answer as `<label> <status> <hex>`.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -18,7 +16,6 @@ use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, St
 use busbar_plugin_sdk::records::tag;
 use busbar_plugin_sdk::types::{Bytes, Call, Status};
 
-/// Answers every crypto call "unsupported": a transcript never depends on keys or randomness.
 struct NoCrypto;
 
 impl HostCrypto for NoCrypto {
@@ -38,7 +35,6 @@ impl HostCrypto for NoCrypto {
 
 static HOST: Host = host::<NoCrypto>();
 
-/// The answer block ceiling every crossing stays within (16 MiB, the reply cap).
 pub(crate) const MAX_OUT: usize = 16 << 20;
 const INITIAL_OUT: usize = 32 << 10;
 
@@ -46,7 +42,6 @@ thread_local! {
     static REUSED_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One crossing, recorded as a line. Returns its answer bytes.
 fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> Vec<u8> {
     let mut buf = REUSED_OUT.with(|cell| cell.take());
     if buf.is_empty() {
@@ -66,8 +61,7 @@ fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status)
     bytes
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+// Zero the INSTANCE record's heap address so open transcripts are deterministic across runs.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     if label != "open" && !label.starts_with("open.") {
@@ -86,15 +80,13 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// One NEED_RES record as core's need router writes it: `op`, `status`, `a`, data0, then data1's header pairs (a
-/// non-OK answer carries only its status). Every field native-endian, the record padded to 8.
+/// Encodes a native-endian, 8-byte-padded NEED_RES record (non-OK answers omit payload data).
 pub fn need_res(op: u32, status: u32, a: u64, data0: &[u8], pairs1: &[(&str, &[u8])]) -> Vec<u8> {
     let ok = status == 0;
     let mut data1 = Vec::new();
@@ -130,7 +122,6 @@ pub fn need_res(op: u32, status: u32, a: u64, data0: &[u8], pairs1: &[(&str, &[u
     out
 }
 
-/// Describe, then check and open with `settings`, each recorded: the opened instance of kind `K`, if any.
 fn admit<K: Kind>(
     log: &mut String,
     plugin: &'static LinkedPlugin,
@@ -156,7 +147,6 @@ fn admit<K: Kind>(
     inst
 }
 
-/// One async call over `bufs` and each NEED step after it (at most 16), every crossing recorded.
 fn chain<K: Kind>(
     log: &mut String,
     label: &str,
@@ -195,9 +185,6 @@ fn chain<K: Kind>(
     }
 }
 
-/// A hook image's transcript: describe; check, then open, with `settings`; then each `(point, view)` of `calls`
-/// through `on` and through `on_io` (whichever the image serves, the other answers its refusal), answering each NEED
-/// step of `on_io` with `answer(need records)`.
 pub fn hook(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
