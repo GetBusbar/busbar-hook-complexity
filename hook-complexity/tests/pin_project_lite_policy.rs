@@ -1,5 +1,4 @@
-//! Dependency policy (Aikido 66266449): no lockfile of this repository may resolve
-//! `pin-project-lite` below 0.2.19.
+//! Policy: workspace lockfiles must resolve `pin-project-lite` at 0.2.19 or newer.
 
 fn valid_ident_chars(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')

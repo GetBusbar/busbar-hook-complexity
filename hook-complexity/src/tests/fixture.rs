@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Test fixtures: the hook view as core writes it (IF §8.4), built with the SDK's own writer.
+//! Test fixtures for building hook views and recording opinions.
 
 use crate::door::ViewBytes;
 use crate::routing::{Abstained, Opine, FIELD_TEXT_COMPLETE, FIELD_TOOL_COUNT, READS_CONTENT_TYPE};
@@ -10,19 +10,15 @@ use busbar_plugin_sdk::records::{Reply, Writer};
 use busbar_plugin_sdk::typed::hook::View;
 use busbar_plugin_sdk::typed::Full;
 
-/// A test's view is plain bytes; production reads core's lent bytes.
 impl ViewBytes for &[u8] {
     fn with<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R {
         f(View::new(self))
     }
 }
 
-/// The opinion a test records: what the pure half asked the sink for.
 #[derive(Default)]
 pub(crate) struct Answer {
-    /// The PRIORITIZE order, when one was given.
     pub order: Option<Vec<u32>>,
-    /// How many opinions were given (exactly one, or the sink was misused).
     pub opinions: usize,
     pub abstained: Abstained,
 }
@@ -39,13 +35,10 @@ impl Opine for Answer {
     }
 }
 
-/// The ORDER indices of a PRIORITIZE answer; `None` for any other answer.
 pub(crate) fn order_of(answer: &Answer) -> Option<Vec<u32>> {
     answer.order.clone()
 }
 
-/// A view with `tools` declared tools and the text-complete field when `complete` (projection fields), the
-/// content document of the type this hook reads when given, and one CANDIDATE per `(index, member)`.
 pub(crate) fn view(
     tools: u64,
     complete: bool,
@@ -87,7 +80,6 @@ pub(crate) fn view(
     w.as_bytes().to_vec()
 }
 
-/// A content document of plain-text messages (no characters that need a JSON escape).
 pub(crate) fn conversation(messages: &[(&str, &str)]) -> String {
     let items: Vec<String> = messages
         .iter()
@@ -96,12 +88,10 @@ pub(crate) fn conversation(messages: &[(&str, &str)]) -> String {
     format!(r#"{{"messages":[{}]}}"#, items.join(","))
 }
 
-/// The two-tier settings every test starts from.
 pub(crate) const SETTINGS: &str = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","not-authorized"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
 
 pub(crate) const STANDARD_REQUEST: &[u8] = br#"{"messages":[{"role":"assistant","text":"context"},{"role":"user","text":"latest"}],"model":"classifier","tiers":[{"description":"simple","examples":[],"label":"easy"},{"description":"complex","examples":[],"label":"hard"}],"version":1}"#;
 
-/// A complete, tool-free view whose four messages end `user: latest`, `assistant: after`, with two candidates.
 pub(crate) fn standard() -> Vec<u8> {
     view(
         0,

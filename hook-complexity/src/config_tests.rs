@@ -53,8 +53,6 @@ fn classification_settings_reject_invalid_thresholds_tiers_and_bounds() {
     ));
 }
 
-/// The bound counts what every request carries (the model and each tier's label, description and examples), not
-/// the candidate selectors, which never leave the hook.
 #[test]
 fn the_input_bound_counts_what_a_request_carries_not_the_candidates() {
     let selectors: Vec<String> = (0..40)
@@ -124,7 +122,6 @@ fn settings_data_errors_keep_supplied_values_out_of_diagnostics() {
     }
 }
 
-/// An unknown key is named in the refusal (the sdk's one JSON reader names it, with its path); its value is not.
 #[test]
 fn an_unknown_setting_is_named_and_its_value_is_not() {
     let Err(text) = Config::parse(with(r#""sample-setting-key":"sample-setting-text""#).as_bytes())
@@ -139,8 +136,6 @@ fn an_unknown_setting_is_named_and_its_value_is_not() {
     assert!(!text.contains("sample-setting-text"), "{text:?}");
 }
 
-/// A malformed bag is refused in the parser's words on one line: no ` at line L column C` and no fragment of
-/// the operator's bag.
 #[test]
 fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
     for bag in [
@@ -156,7 +151,6 @@ fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
     }
 }
 
-/// Tier examples are bounded as documented and carried, escaped, in every request's tail.
 #[test]
 fn tier_examples_are_bounded_and_carried_in_the_request() {
     let with_examples = |examples: &str| {
@@ -190,7 +184,6 @@ fn tier_examples_are_bounded_and_carried_in_the_request() {
     );
 }
 
-/// Every documented settings limit admits its bound and refuses one past it.
 #[test]
 fn settings_limits_admit_their_bounds_and_refuse_one_past() {
     for field in [
@@ -201,7 +194,6 @@ fn settings_limits_admit_their_bounds_and_refuse_one_past() {
     ] {
         assert!(!refused(&with(field)), "{field}");
     }
-    // Each limit names the setting that broke it.
     for (field, expected) in [
         (
             r#""previous_messages":33"#,

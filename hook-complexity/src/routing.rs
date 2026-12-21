@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The pure half of the hook: the child request built from the view, the classifier's answer judged against
-//! the settings, and the answer records written (IF §8.4). Nothing here touches the host.
+//! Pure request building, classifier response validation, and candidate prioritization.
 
 use crate::config::{Config, MissingConfidence, Tier, MAX_TIERS};
 use busbar_plugin_sdk::json;
@@ -17,15 +16,12 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 
-/// Why the hook abstained (for the log; the reason goes no further), or `None` when it gave an opinion.
+/// Abstention reason for debug logging, or `None` when an opinion was emitted.
 pub(crate) type Abstained = Option<&'static str>;
 
-/// The two opinions this hook gives, so the pure half can be driven without the SDK's sink (the production one is
-/// [`OpinionIo`]).
+/// Sink for hook opinions (`OpinionIo` in production).
 pub(crate) trait Opine {
-    /// No opinion.
     fn abstain(&mut self) -> Result<(), Full>;
-    /// Route to these candidates first, in this order.
     fn prioritize(&mut self, set: impl IntoIterator<Item = u32>) -> Result<(), Full>;
 }
 
@@ -58,7 +54,7 @@ struct Probabilities<'a> {
     invalid: bool,
 }
 
-/// Use the same borrow-or-own string decoding as the top-level classifier labels.
+/// Preserves zero-copy borrowing for unescaped probability keys.
 #[derive(Deserialize)]
 #[serde(transparent)]
 struct ProbabilityLabel<'a>(#[serde(borrow)] Cow<'a, str>);
@@ -108,19 +104,11 @@ impl<'de: 'a, 'a> Deserialize<'de> for Probabilities<'a> {
     }
 }
 
-/// The content document type this hook reads: the hook view's CONTENT is read only when the view states this
-/// type (`S_CONTENT_TYPE`, the type the projecting plane declares). It reads messages with a text
-/// `content` and a `user` or `assistant` role, and abstains if the optional `tools` array is nonempty.
 pub(crate) const READS_CONTENT_TYPE: &str = "conversation1";
-/// The optional tool count projection field (`P_FIELD`, decimal text).
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
-/// The optional tool-presence projection field (`P_FIELD`, positive decimal text when tools are present).
 pub(crate) const FIELD_HAS_TOOLS: &str = "has_tools";
-/// The required text-completeness projection field (`P_FIELD`, decimal `1` when complete).
 pub(crate) const FIELD_TEXT_COMPLETE: &str = "request_text_complete";
 
-/// The parts of the view this hook reads: projection fields, the content type, the content document and
-/// (when validating for dispatch) whether every candidate is well-framed and at least one matches a tier.
 struct Seen<'a> {
     tool_count: Option<u64>,
     has_tools: Option<u64>,
@@ -204,7 +192,6 @@ impl<'a> Seen<'a> {
     }
 }
 
-/// A projection field's decimal text; anything else is a malformed view.
 fn decimal(value: &[u8]) -> Result<u64, &'static str> {
     std::str::from_utf8(value)
         .ok()
@@ -212,19 +199,14 @@ fn decimal(value: &[u8]) -> Result<u64, &'static str> {
         .ok_or("view_malformed")
 }
 
-/// Why a conversation cannot be asked about: a shape this hook does not read.
 const UNSUPPORTED: &str = "unsupported_message_projection";
-/// Why a conversation cannot be asked about: the request declares tools.
 const TOOLS_PRESENT: &str = "unsupported_tool_projection";
-/// Why a request is not sent: it does not fit the configured bound.
 const TOO_LARGE: &str = "input_byte_limit";
 const MESSAGES_START: &[u8] = br#"{"messages":["#;
 const MESSAGES_END: &[u8] = b"]";
-/// The request prefix for a single user message with one byte of text.
 pub(crate) const MIN_MESSAGES_BYTES: usize =
     MESSAGES_START.len() + br#"{"role":"user","text":"x"}"#.len() + MESSAGES_END.len();
 
-/// A member name of the content document ([`READS_CONTENT_TYPE`]).
 enum Key {
     Messages,
     Tools,
@@ -255,7 +237,6 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-/// Where in the document a [`Reader`] is.
 #[derive(Clone, Copy)]
 enum At {
     Document,
@@ -296,30 +277,25 @@ impl OutWriter<'_> {
     }
 }
 
-/// What one read of the document keeps. The document is read twice and no message is copied out of it: the
-/// first read finds the last `user` message, the second writes the window that ends there into the request.
+/// Two-pass document scanner: pass 1 locates the last user message, pass 2 writes the window.
 struct Scan<'a, 'o> {
-    /// The request writer and its byte limit (second read only).
     out: Option<&'a mut OutWriter<'o>>,
-    /// The indices of the messages the request takes.
     window: RangeInclusive<usize>,
-    /// The message being read, and which of its `role` (1) and `content` (2) it has shown.
     index: usize,
+    // Bitmask: 1 = role, 2 = content.
     seen: u8,
     last_user: Option<usize>,
     has_tools: bool,
-    /// The first reason the request cannot be made.
     refused: Option<&'static str>,
 }
 
 impl<'a, 'o> Scan<'a, 'o> {
-    /// The reader for the value at `at`.
     fn at(&mut self, at: At) -> Reader<'_, 'a, 'o> {
         Reader { at, scan: self }
     }
     fn refuse<E: serde::de::Error>(&mut self, reason: &'static str) -> Result<(), E> {
         self.refused.get_or_insert(reason);
-        // The first pass validates the entire document. Only the writing pass can stop early.
+        // Pass 1 validates the entire document; only pass 2 can abort early.
         if self.out.is_some() {
             return Err(E::custom(reason));
         }
@@ -333,8 +309,7 @@ impl<'a, 'o> Scan<'a, 'o> {
         }
         Ok(())
     }
-    /// Something other than text where this hook reads text. Message content in parts is a shape the document
-    /// may hold; it is refused only in a message the request takes.
+    // Non-text content parts are only rejected for messages inside the selected window.
     fn other<E: serde::de::Error>(&mut self, at: At) -> Result<(), E> {
         if !matches!(at, At::Content) || self.out.is_some() {
             return self.refuse(UNSUPPORTED);
@@ -467,7 +442,6 @@ impl<'de, 'a, 'o> Visitor<'de> for Reader<'_, 'a, 'o> {
             At::Content => !v.is_empty(),
             _ => return scan.refuse(UNSUPPORTED),
         };
-        // Only the second read writes, and only a message the request takes reaches it here.
         if let Some(out) = scan.out.as_ref() {
             if !asked {
                 return scan.refuse::<E>(UNSUPPORTED);
@@ -482,7 +456,6 @@ impl<'de, 'a, 'o> Visitor<'de> for Reader<'_, 'a, 'o> {
     }
 }
 
-/// One read of `document`: the index of its last `user` message, or the reason it cannot be asked about.
 fn read(
     document: &str,
     out: Option<&mut OutWriter<'_>>,
@@ -516,8 +489,7 @@ fn read(
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// One JSON string through `put`, escaped as JSON requires and no more: `"`, `\`, and the control bytes below
-/// 0x20.
+/// Writes `s` as a JSON string, escaping `"`, `\`, and control bytes < 0x20.
 pub(crate) fn string<E>(s: &str, put: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
     put(b"\"")?;
     let bytes = s.as_bytes();
@@ -599,9 +571,6 @@ fn build_request(
     Ok(storage)
 }
 
-/// The child request for `view`: its selected messages, then `tail` ([`Config::tail`]), in one block that never
-/// holds more than `max_input_bytes` and is wiped when the caller finishes or drops it. An `Err` is the reason
-/// the hook abstains without asking the classifier.
 #[cfg(test)]
 pub(crate) fn request(
     view: View<'_>,
@@ -612,9 +581,7 @@ pub(crate) fn request(
     build_request(&view, cfg, tail, true).map(|req| req.unwrap_or_default())
 }
 
-/// One pre-dispatch view pass: reads the projection, validates candidates alongside it, builds the child
-/// request, and checks candidate eligibility only after request validation succeeds so abstention precedence
-/// stays unchanged.
+/// Single pre-dispatch pass: validates projection and candidates while preserving abstention precedence.
 pub(crate) fn prepare(
     view: View<'_>,
     cfg: &Config,
@@ -634,7 +601,6 @@ pub(crate) fn prepare(
     request.ok_or("uniform_candidate_tiers")
 }
 
-/// Whether `version`, `source` and `schema` name an answer schema this hook reads.
 fn supported(version: u32, source: &str, schema: &str) -> bool {
     version == 1
         && matches!(
@@ -646,9 +612,7 @@ fn supported(version: u32, source: &str, schema: &str) -> bool {
         )
 }
 
-/// Why an answer that does not parse as [`Classification`] is refused. One that names a schema this hook does
-/// not read is an unsupported schema whatever its other fields, so the log tells a version mismatch apart from a
-/// corrupt answer.
+/// Distinguishes an unsupported schema version from a malformed response.
 fn unparsed(bytes: &[u8]) -> &'static str {
     enum VersionToken {
         Supported(u32),
@@ -784,7 +748,6 @@ fn unparsed(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Judges the classifier's answer against the settings: the chosen tier, or the reason to abstain.
 pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("malformed_result");
@@ -837,7 +800,6 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
     }
 }
 
-/// Each candidate's index and borrowed member name, in view order, or an error for malformed records.
 fn candidates<'a>(view: View<'a>) -> impl Iterator<Item = Result<(u32, &'a str), ()>> + 'a {
     view.items().filter_map(|item| match item {
         Err(_) => Some(Err(())),
@@ -848,7 +810,6 @@ fn candidates<'a>(view: View<'a>) -> impl Iterator<Item = Result<(u32, &'a str),
     })
 }
 
-/// The single member name of a well-framed candidate.
 fn candidate_member<'a>(candidate: &Candidate<'a>) -> Result<&'a str, ()> {
     let mut member = None;
     for part in candidate.parts() {
@@ -862,7 +823,7 @@ fn candidate_member<'a>(candidate: &Candidate<'a>) -> Result<&'a str, ()> {
     member.ok_or(())
 }
 
-/// Look for a match, and validate every candidate even after finding one.
+// Validates every candidate even after finding a match.
 fn check_members(
     view: View<'_>,
     no_match: &'static str,
@@ -880,9 +841,7 @@ fn check_members(
     }
 }
 
-/// The opinion for the chosen `tier`: PRIORITIZE with the indices of the view's candidates the tier authorises,
-/// in view order. It never invents a candidate: a malformed view or a tier that authorises none is an abstain.
-/// The view is read twice (checked, then written) and none of it is kept.
+/// Emits PRIORITIZE for tier-authorized candidates in view order, using two passes without retaining the view.
 pub(crate) fn prefer(out: &mut impl Opine, view: View<'_>, tier: &Tier) -> Result<Abstained, Full> {
     if let Err(reason) = check_members(view, "no_authorized_candidates", |member| {
         tier.names_member(member)
@@ -897,7 +856,6 @@ pub(crate) fn prefer(out: &mut impl Opine, view: View<'_>, tier: &Tier) -> Resul
     Ok(None)
 }
 
-/// The ABSTAIN opinion, and why.
 pub(crate) fn abstain(out: &mut impl Opine, reason: &'static str) -> Result<Abstained, Full> {
     out.abstain()?;
     Ok(Some(reason))

@@ -11,7 +11,6 @@ use busbar_plugin_sdk::hook::{tag, CandidateRec, S_CONTENT_TYPE};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::typed::hook::View;
 
-/// The opinion `prefer` gives for `view` and `tier`.
 fn preferred(view: &[u8], tier: &crate::config::Tier) -> Answer {
     let mut answer = Answer::default();
     answer.abstained = prefer(&mut answer, View::new(view), tier).unwrap();
@@ -472,8 +471,6 @@ fn classification_requires_any_top_level_tools_array_to_be_empty() {
     }
 }
 
-/// The document is read where it lies: what is outside the window is passed over, and a shape this hook does
-/// not read is refused wherever it is.
 #[test]
 fn classification_reads_the_document_in_place() {
     let mut cfg = cfg();
@@ -518,7 +515,6 @@ fn classification_reads_the_document_in_place() {
         );
     }
     assert_eq!(messages("{}"), Err("missing_user_request"));
-    // A content document whose body is not UTF-8.
     let mut not_utf8 = Reply::new();
     not_utf8
         .put_pair(tag::P_FIELD, FIELD_TEXT_COMPLETE, b"1")
@@ -533,9 +529,6 @@ fn classification_reads_the_document_in_place() {
     );
 }
 
-/// OP-H1 (ARCH-X09): the hook reads only the content type it declares, from the generic view. A document the
-/// view states under any other type is not read (abstain), however much it looks like this hook's shape; the
-/// projection fields are the plane's declared text fields; a candidate is named by its member.
 #[test]
 fn classification_reads_only_its_declared_content_type() {
     let cfg = cfg();
@@ -558,12 +551,10 @@ fn classification_reads_only_its_declared_content_type() {
             "{other:?}"
         );
     }
-    // A projection field that is not decimal text is a malformed view, never a guess.
     let mut bad = Reply::new();
     bad.put_pair(tag::P_FIELD, FIELD_TOOL_COUNT, b"some")
         .unwrap();
     assert_eq!(payload(bad.as_bytes(), &cfg), Err("view_malformed"));
-    // The tier's candidates are member names.
     let tier = cfg.tiers.iter().find(|t| t.label == "hard").unwrap();
     let members = view(0, true, None, &[(4, "large"), (5, "small")]);
     let answer = preferred(&members, tier);
@@ -596,7 +587,6 @@ fn classification_request_at_the_bound_is_admitted_and_one_byte_more_refused() {
     assert_eq!(payload(&v, &cfg), Err("input_byte_limit"));
 }
 
-/// The request for a single user message `start{text}end`.
 fn request_around(text: &str, cfg: &Config) -> Result<Vec<u8>, &'static str> {
     let convo = format!(r#"{{"messages":[{{"role":"user","content":"start{text}end"}}]}}"#);
     payload(&view(0, true, Some(&convo), &[]), cfg)
