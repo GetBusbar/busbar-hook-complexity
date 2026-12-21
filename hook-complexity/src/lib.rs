@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded text classification: a classifier ranks the request into a configured tier and the hook prefers
-//! that tier's candidates (MIN-3 `hook` kind).
+//! Bounded text classification hook that routes requests by preferring a classifier-selected tier.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]

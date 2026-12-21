@@ -106,7 +106,7 @@ impl<'de> Deserialize<'de> for Tier {
 }
 
 impl Tier {
-    /// Selectors are sorted by `Config::parse` for allocation-free membership checks.
+    // Candidates are sorted by Config::parse for binary search.
     pub(crate) fn names_member(&self, member: &str) -> bool {
         self.candidates
             .binary_search_by(|candidate| candidate.as_str().cmp(member))
@@ -167,7 +167,7 @@ impl<'de> Deserialize<'de> for Mode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
-    /// One value, `prefer`: accepted and checked, never read.
+    // Accepted and validated for schema compatibility, never read.
     #[serde(default, rename = "mode")]
     _mode: Mode,
     pub classifier_model: String,
@@ -188,9 +188,7 @@ fn input_limit() -> usize {
     16_384
 }
 impl Config {
-    /// Parse and validate the settings bytes (`check` and `open`, never per request), and build the part of
-    /// every child request they fix ([`Config::tail`]). The one settings shape is the 1.x shape, so there is
-    /// nothing older to convert and an unknown key is refused, not ignored.
+    /// Parses and validates settings and pre-serializes the fixed child request tail.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
         if settings.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return Err("complexity settings: the settings must be a JSON object".into());
@@ -208,9 +206,7 @@ impl Config {
         }
         Ok((cfg, tail))
     }
-    /// The serialised part of every request that these settings fix: the classifier model, the tiers and the
-    /// version, as they follow the messages (`,"model":..,"tiers":..,"version":1}`), keys sorted. Built once
-    /// per instance (settings are immutable), so a request encodes only its messages.
+    /// Pre-serializes the immutable request suffix (`model`, `tiers`, `version`) with sorted keys.
     pub fn tail(&self) -> Result<Vec<u8>, Full> {
         let limit = self
             .max_input_bytes
@@ -253,9 +249,8 @@ impl Config {
         out.shrink_to_fit();
         Ok(out)
     }
-    /// Authoritative settings validation. JSON Schema `minLength`/`maxLength` in
-    /// `settings.schema.json` count Unicode code points as an upper-bound pre-check, whereas this
-    /// validator enforces exact UTF-8 byte limits on every string field.
+    /// Enforces exact UTF-8 byte limits on every string field; JSON Schema `minLength`/`maxLength`
+    /// in `settings.schema.json` only pre-checks Unicode code points.
     fn validate(&self) -> Result<(), String> {
         if self.classifier_model.is_empty() || self.classifier_model.len() > 256 {
             return Err("classifier_model must be 1 to 256 UTF-8 bytes long".into());
