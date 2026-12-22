@@ -32,15 +32,27 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Semi,
 }
 
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+    let mut in_use = false;
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        match tok {
+            Tok::Semi => in_use = false,
+            Tok::Word(word) if word == "use" => in_use = true,
+            Tok::Word(word) if word == ROOT => {
+                if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
+                    let mut prefix = vec![ROOT.to_owned()];
+                    walk_tree(&toks, i + 2, in_use, &mut prefix, &mut found);
+                } else {
+                    // Without `::` the crate itself is imported or aliased, hiding later paths.
+                    found.push((*line, ROOT.to_owned()));
+                }
+            }
+            _ => {}
         }
     }
     found
@@ -49,17 +61,25 @@ fn scan(src: &str) -> Vec<(usize, String)> {
 fn walk_tree(
     toks: &[(usize, Tok)],
     at: usize,
+    in_use: bool,
     prefix: &mut Vec<String>,
     found: &mut Vec<(usize, String)>,
 ) -> usize {
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let nested = toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path);
+            if banned(&prefix[1..]) || (in_use && !nested && binds_parent(&prefix[1..])) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
+            let end = if nested {
+                walk_tree(toks, at + 2, in_use, prefix, found)
+            } else if toks
+                .get(at + 1)
+                .is_some_and(|t| t.1 == Tok::Word("as".into()))
+            {
+                // Step over `as <alias>`: the alias is not a path segment.
+                at + 3
             } else {
                 at + 1
             };
@@ -73,7 +93,7 @@ fn walk_tree(
                     Tok::Close => return i + 1,
                     Tok::Comma => i += 1,
                     _ => {
-                        let next = walk_tree(toks, i, prefix, found);
+                        let next = walk_tree(toks, i, in_use, prefix, found);
                         i = next.max(i + 1);
                     }
                 }
@@ -88,6 +108,20 @@ fn banned(path: &[String]) -> bool {
     match path {
         [first] => MODULES.contains(&first.as_str()) || ITEMS.contains(&first.as_str()),
         [first, second] => PAIRS.contains(&(first.as_str(), second.as_str())),
+        _ => false,
+    }
+}
+
+fn is_parent(module: &str) -> bool {
+    PAIRS.iter().any(|(parent, _)| *parent == module)
+}
+
+/// Whether an import ending at `path` binds the crate root or a module that holds a banned pair,
+/// which would let later code reach the wire without naming `ROOT`.
+fn binds_parent(path: &[String]) -> bool {
+    match path {
+        [leaf] => matches!(leaf.as_str(), "self" | "*") || is_parent(leaf),
+        [module, leaf] => is_parent(module) && matches!(leaf.as_str(), "self" | "*"),
         _ => false,
     }
 }
@@ -116,6 +150,8 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            (';', _, _) => out.push((line, Tok::Semi)),
+            ('*', _, _) => out.push((line, Tok::Word("*".into()))),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
@@ -260,4 +296,38 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
             (8, "busbar_plugin_sdk::wire".to_owned()),
         ]
     );
+}
+
+#[test]
+fn scan_detects_crate_aliases_and_imports_that_bind_a_wire_parent_module() {
+    for src in [
+        "use busbar_plugin_sdk::hook; const X: u16 = hook::tag::CANDIDATE;",
+        "use busbar_plugin_sdk as sdk; use sdk::records::Reply;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::hook as h;",
+        "use busbar_plugin_sdk::hook::{self as wire};",
+        "use busbar_plugin_sdk::{hook, json};",
+        "use busbar_plugin_sdk::{json as j, hook as h};",
+        "use busbar_plugin_sdk::hook::*;",
+        "use busbar_plugin_sdk::{json, hook::{View, *}};",
+    ] {
+        assert!(!scan(src).is_empty(), "not flagged: {src}");
+    }
+}
+
+#[test]
+fn scan_allows_typed_imports_sdk_macros_and_import_aliases() {
+    for src in [
+        "use busbar_plugin_sdk::host::{level, HostExt};",
+        "use busbar_plugin_sdk::typed::hook::View;",
+        "use busbar_plugin_sdk::typed::{hook, Full};",
+        "use busbar_plugin_sdk::json;",
+        "use busbar_plugin_sdk::{json as records, secure as hook};",
+        "busbar_plugin_sdk::export!(busbar_hook_complexity::PLUGIN);",
+        "pub use busbar_hook_complexity::PLUGIN; busbar_plugin_sdk::export!(PLUGIN);",
+    ] {
+        assert_eq!(scan(src), Vec::<(usize, String)>::new(), "flagged: {src}");
+    }
 }
