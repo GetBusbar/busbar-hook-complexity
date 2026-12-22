@@ -98,6 +98,17 @@ fn the_billing_scan_sees_billing_words_inside_identifiers() {
         "budget_remaining_micros: 0,",
         "rec.chargeAmount",
         "let ledger = Ledger::new();",
+        "let billing_id = 1;",
+        "struct BillingClient;",
+        "let prices = [];",
+        "let charges = 0;",
+        "fn charged() {}",
+        "let holds = 0;",
+        "let settled = true;",
+        "fn settlement() {}",
+        "struct RateCard;",
+        "let rate_card = 0;",
+        "const RATE_CARDS: u8 = 0;",
     ] {
         assert!(billing_word(line).is_some(), "not flagged: {line}");
     }
@@ -107,6 +118,8 @@ fn the_billing_scan_sees_billing_words_inside_identifiers() {
         "struct Holder;",
         "let unholdable = true;",
         "max_input_bytes",
+        "rate_headroom_ppm: 0,",
+        "let card = rate;",
     ] {
         assert_eq!(billing_word(line), None, "flagged: {line}");
     }

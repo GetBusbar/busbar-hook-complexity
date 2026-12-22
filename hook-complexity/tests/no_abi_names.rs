@@ -261,3 +261,37 @@ fn scan_detects_plain_and_grouped_paths_including_after_raw_backslash_and_ignore
         ]
     );
 }
+
+#[test]
+fn scan_detects_crate_aliases_and_imports_that_bind_a_wire_parent_module() {
+    for src in [
+        "use busbar_plugin_sdk::hook; const X: u16 = hook::tag::CANDIDATE;",
+        "use busbar_plugin_sdk as sdk; use sdk::records::Reply;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::hook as h;",
+        "use busbar_plugin_sdk::hook::{self as wire};",
+        "use busbar_plugin_sdk::{hook, json};",
+        "use busbar_plugin_sdk::{json as j, hook as h};",
+        "use busbar_plugin_sdk::hook::*;",
+        "use busbar_plugin_sdk::{json, hook::{View, *}};",
+    ] {
+        assert!(!scan(src).is_empty(), "not flagged: {src}");
+    }
+}
+
+#[test]
+fn scan_allows_typed_imports_sdk_macros_and_import_aliases() {
+    for src in [
+        "use busbar_plugin_sdk::host::{level, HostExt};",
+        "use busbar_plugin_sdk::typed::hook::View;",
+        "use busbar_plugin_sdk::typed::{hook, Full};",
+        "use busbar_plugin_sdk::json;",
+        "use busbar_plugin_sdk::{json as records, secure as hook};",
+        "busbar_plugin_sdk::export!(busbar_hook_complexity::PLUGIN);",
+        "pub use busbar_hook_complexity::PLUGIN; busbar_plugin_sdk::export!(PLUGIN);",
+    ] {
+        assert_eq!(scan(src), Vec::<(usize, String)>::new(), "flagged: {src}");
+    }
+}
