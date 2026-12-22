@@ -7,8 +7,35 @@ use std::fs;
 use std::path::Path;
 
 const BILLING_WORDS: &[&str] = &[
-    "ledger", "price", "pricing", "settle", "hold", "charge", "bill", "ratecard", "micros",
+    "ledger",
+    "ledgers",
+    "price",
+    "prices",
+    "priced",
+    "pricing",
+    "settle",
+    "settles",
+    "settled",
+    "settling",
+    "settlement",
+    "settlements",
+    "hold",
+    "holds",
+    "charge",
+    "charges",
+    "charged",
+    "charging",
+    "bill",
+    "bills",
+    "billed",
+    "billing",
+    "billable",
+    "ratecard",
+    "ratecards",
+    "micros",
     "budget",
+    "budgets",
+    "budgeted",
 ];
 
 fn walk_rs(dir: &Path, root: &Path, out: &mut Vec<(String, usize, String)>) {
@@ -78,7 +105,15 @@ fn segments(line: &str) -> Vec<String> {
 }
 
 fn billing_word(line: &str) -> Option<&'static str> {
-    segments(line).iter().find_map(|segment| {
+    let segments = segments(line);
+    // `RateCard` and `rate_card` split into two segments, so no single word matches them.
+    if segments
+        .windows(2)
+        .any(|pair| pair[0] == "rate" && matches!(pair[1].as_str(), "card" | "cards"))
+    {
+        return Some("ratecard");
+    }
+    segments.iter().find_map(|segment| {
         BILLING_WORDS
             .iter()
             .copied()
