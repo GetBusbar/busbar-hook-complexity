@@ -121,6 +121,56 @@ fn billing_word(line: &str) -> Option<&'static str> {
     })
 }
 
+/// The calls that ask the host for something: `Ctx::need`, the connection helpers over it and the host's
+/// own child call. `write`, `read` and `close` are left out because their names are common; they need an
+/// open connection, which only `need` and `conn_open` can produce.
+const ASKS: &[&str] = &["need", "conn_open", "starttls", "read_into", "child"];
+
+const CHILD_NEED: &str = "ChildNeed(";
+
+/// How many calls on `line` ask the host for something, as a method or a path, turbofish included.
+fn asks(line: &str) -> usize {
+    ASKS.iter()
+        .map(|name| {
+            line.match_indices(name)
+                .filter(|(at, _)| {
+                    let (before, rest) = line.split_at(*at);
+                    let after = &rest[name.len()..];
+                    (before.ends_with('.') || before.ends_with("::"))
+                        && (after.starts_with('(') || after.starts_with("::<"))
+                })
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn the_need_scan_sees_every_way_to_ask_the_host() {
+    for line in [
+        "self.0.need(ChildNeed(payload))",
+        "cx.need::<ChildNeed>(ChildNeed(payload))",
+        "Ctx::need(&cx, request)",
+        ".need(request)",
+        "cx.conn_open(dest, tls, egress)",
+        "cx.starttls(&conn, tls)",
+        "cx.read_into(&conn, max, &mut buf)",
+        "cx.services().child(payload)",
+    ] {
+        assert_eq!(asks(line), 1, "not counted once: {line}");
+    }
+    assert_eq!(asks("(cx.need(a), cx.need::<B>(b))"), 2);
+    for line in [
+        "use busbar_plugin_sdk::need::need_status;",
+        "refused, Child as ChildNeed, ChildAnswer, Ctx,",
+        "child.ask(request.as_slice())",
+        "fn need(&self) {}",
+        "self.needed(1)",
+        "self.read(f)",
+    ] {
+        assert_eq!(asks(line), 0, "counted: {line}");
+    }
+}
+
 #[test]
 fn the_billing_scan_sees_billing_words_inside_identifiers() {
     for line in [
@@ -197,15 +247,20 @@ fn the_only_need_the_hook_asks_is_the_child_step_naming_just_the_payload() {
     let lines = production_lines();
     let need_sites: Vec<_> = lines
         .iter()
-        .filter(|(_, _, line)| line.contains(".need("))
+        .filter(|(_, _, line)| asks(line) > 0 || line.contains(CHILD_NEED))
         .collect();
-    let total: usize = need_sites
-        .iter()
-        .map(|(_, _, line)| line.matches(".need(").count())
-        .sum();
+    let total: usize = need_sites.iter().map(|(_, _, line)| asks(line)).sum();
     assert_eq!(
         total, 1,
         "exactly one Need is asked across all production files: {need_sites:?}"
+    );
+    let built: usize = need_sites
+        .iter()
+        .map(|(_, _, line)| line.matches(CHILD_NEED).count())
+        .sum();
+    assert_eq!(
+        built, 1,
+        "the CHILD request is built only where it is asked: {need_sites:?}"
     );
     assert!(
         need_sites[0].2.contains("self.0.need(ChildNeed(payload))"),

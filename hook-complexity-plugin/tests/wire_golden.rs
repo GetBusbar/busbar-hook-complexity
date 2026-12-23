@@ -153,7 +153,12 @@ fn views() -> Vec<(u32, Vec<u8>)> {
                 "0",
                 "1",
                 Some(&standard),
-                &[(1, "small"), (8, "small"), (3, "not-authorized")],
+                &[
+                    (1, "small"),
+                    (8, "small"),
+                    (3, "not-authorized"),
+                    (5, "large"),
+                ],
             )
             .as_bytes()
             .to_vec(),
@@ -164,7 +169,7 @@ fn views() -> Vec<(u32, Vec<u8>)> {
                 "0",
                 "1",
                 Some(&standard),
-                &[(u32::MAX, "small"), (0, "small")],
+                &[(u32::MAX, "small"), (0, "small"), (5, "large")],
             )
             .as_bytes()
             .to_vec(),

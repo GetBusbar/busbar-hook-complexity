@@ -22,7 +22,7 @@ The hook serves `POINT_ROUTE` through `on_io` and claims the strategy word `comp
 
 1. Reads the routing view: the optional `tool_count` and `has_tools` fields, the required `request_text_complete` field (all `P_FIELD`, decimal text), the content type (`S_CONTENT_TYPE`), the content document (`CONTENT`) and each candidate's member record (`C_MEMBER`).
 2. Builds a classification request from the latest `user` message and up to `previous_messages` messages before it, bounded by `max_input_bytes`.
-3. Checks that at least one candidate matches some configured tier, so it does not send a classifier request that could never change the order.
+3. Checks that at least one candidate matches a configured tier and that at least two candidates differ in tier membership, so it does not send a classifier request that could never change the order.
 4. Asks the classifier once through core's CHILD step.
 5. Validates the answer and returns `VERDICT` prioritize with an `ORDER` of the matching candidates, in view order, or abstains.
 
@@ -134,8 +134,10 @@ Unknown fields are rejected.
 
 `confidence` and `probabilities` are optional, and JSON `null` counts as absent for both.
 
-- **`confidence`:** if present, it must be finite and in `[0, 1]`. A value below `min_confidence` abstains. If it is missing, the hook abstains unless `missing_confidence: accept`. Only `confidence` is compared against the threshold.
-- **`probabilities`:** if present, it must map each configured tier label exactly once to a finite value in `[0, 1]`. The values must sum to 1 within `1e-6`, plus a rounding allowance of one `f64` epsilon per term. The chosen label's probability must be at least as high as every other tier's.
+- **`confidence`:** if present, it must be in `[0, 1]`. A value below `min_confidence` abstains. If it is missing, the hook abstains unless `missing_confidence: accept`. Only `confidence` is compared against the threshold.
+- **`probabilities`:** if present, it must map each configured tier label exactly once to a value in `[0, 1]`. The values must sum to 1 within `1e-6`, plus a rounding allowance of one `f64` epsilon per term. The chosen label's probability must be at least as high as every other tier's.
+
+A number too large for an `f64`, such as `1e400`, does not parse. In either field of an answer that names a supported schema it is `malformed_result`, not a range error.
 
 ## Abstention reasons
 
@@ -148,7 +150,7 @@ Every decision failure abstains, so core's default order applies. The one except
 | `prompt_not_granted` | No content document was lent. |
 | `unsupported_content_type` | The content type is not `conversation1`. |
 | `incomplete_text_projection` | `request_text_complete` is absent or not `1`. |
-| `unsupported_message_projection` | The document is malformed, too deeply nested or structurally invalid, or a windowed message is unsupported. |
+| `unsupported_message_projection` | The document is malformed, not a JSON object, too deeply nested or structurally invalid, or a windowed message is unsupported. |
 | `missing_user_request` | The document has no `user` message. |
 | `input_byte_limit` | The serialized child request would exceed `max_input_bytes`. |
 | `request_allocation_failed` | Allocation of the child request buffer failed. |
@@ -157,11 +159,11 @@ Every decision failure abstains, so core's default order applies. The one except
 | `child_refused_or_timed_out` | The CHILD step was denied, over limit, timed out or unavailable. |
 | `classifier_unavailable` | The child route returned a status other than `200`. |
 | `unsupported_result_schema` | The answer's `version`, `source` and `schema` are readable but are not a supported combination. This applies whatever the answer's other fields are. |
-| `malformed_result` | The answer does not parse, or it names a supported schema but has unknown fields or a field of the wrong type (including a non-numeric `probabilities` value). |
+| `malformed_result` | The answer does not parse, or it names a supported schema but has unknown fields or a field of the wrong type (including a non-numeric `probabilities` value or a number beyond the `f64` range). |
 | `unknown_tier` | The answer's `label` is not a configured tier. |
-| `invalid_probability_schema` | The `probabilities` map parses but breaks its rules: each tier exactly once, each value finite and in `[0, 1]`, summing to 1. |
+| `invalid_probability_schema` | The `probabilities` map parses but breaks its rules: each tier exactly once, each value in `[0, 1]`, summing to 1. |
 | `choice_contradicts_probabilities` | Another tier has a higher probability than the chosen label. |
-| `invalid_confidence` | `confidence` is not finite or is outside `[0, 1]`. |
+| `invalid_confidence` | `confidence` is outside `[0, 1]`. |
 | `low_confidence` | `confidence` is below `min_confidence`. |
 | `missing_confidence` | `confidence` is absent and `missing_confidence` is `abstain`. |
 | `no_authorized_candidates` | The chosen tier matches none of the view's candidates. |
