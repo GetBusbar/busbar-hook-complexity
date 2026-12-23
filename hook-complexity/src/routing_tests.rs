@@ -530,6 +530,34 @@ fn classification_reads_the_document_in_place() {
 }
 
 #[test]
+fn a_document_that_is_not_an_object_is_structurally_invalid_whatever_its_type() {
+    let cfg = cfg();
+    // The first five reach the document visitor as a one-member map when numbers keep their lexemes.
+    for document in [
+        "1.5",
+        "-0",
+        "1e3",
+        "18446744073709551616",
+        " \n1.5",
+        "5",
+        "null",
+        "true",
+        r#""messages""#,
+        "[]",
+        "",
+        " ",
+    ] {
+        assert_eq!(
+            payload(&view(0, true, Some(document), &[]), &cfg),
+            Err("unsupported_message_projection"),
+            "{document:?}"
+        );
+    }
+    let spaced = format!(" \r\n\t{}", conversation(&[("user", "latest")]));
+    assert!(payload(&view(0, true, Some(&spaced), &[]), &cfg).is_ok());
+}
+
+#[test]
 fn classification_reads_only_its_declared_content_type() {
     let cfg = cfg();
     let document = conversation(&[("user", "latest")]);
