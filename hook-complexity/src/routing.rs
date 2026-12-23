@@ -116,7 +116,6 @@ struct Seen<'a> {
     content_type: Option<&'a str>,
     content: Option<&'a [u8]>,
     candidates: Result<bool, &'static str>,
-    candidate_count: usize,
     first_tier_mask: Option<u32>,
     distinct_tier_masks: bool,
 }
@@ -124,6 +123,17 @@ struct Seen<'a> {
 impl<'a> Seen<'a> {
     fn tools_present(&self) -> bool {
         self.tool_count.unwrap_or(0) != 0 || self.has_tools.unwrap_or(0) != 0
+    }
+
+    /// Whether some classifier answer could change the routing order.
+    fn eligibility(&self) -> Result<(), &'static str> {
+        if !self.candidates? {
+            return Err("no_candidates_match_any_tier");
+        }
+        if !self.distinct_tier_masks {
+            return Err("uniform_candidate_tiers");
+        }
+        Ok(())
     }
 
     fn read(view: View<'a>, cfg: Option<&Config>) -> Result<Self, &'static str> {
@@ -134,7 +144,6 @@ impl<'a> Seen<'a> {
             content_type: None,
             content: None,
             candidates: Ok(false),
-            candidate_count: 0,
             first_tier_mask: None,
             distinct_tier_masks: false,
         };
@@ -171,7 +180,6 @@ impl<'a> Seen<'a> {
                                     }
                                 }
                                 *any = *any || mask != 0;
-                                seen.candidate_count += 1;
                                 match seen.first_tier_mask {
                                     None => seen.first_tier_mask = Some(mask),
                                     Some(first) if first != mask => {
@@ -190,6 +198,11 @@ impl<'a> Seen<'a> {
         }
         Ok(seen)
     }
+}
+
+/// Whether the first byte past leading whitespace opens a JSON object.
+pub(crate) fn opens_object(bytes: &[u8]) -> bool {
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
 }
 
 fn decimal(value: &[u8]) -> Result<u64, &'static str> {
@@ -530,7 +543,7 @@ fn build_request(
     cfg: &Config,
     tail: &[u8],
     eligible: bool,
-) -> Result<Option<SecureVec>, &'static str> {
+) -> Result<SecureVec, &'static str> {
     if view.tools_present() {
         return Err(TOOLS_PRESENT);
     }
@@ -544,22 +557,25 @@ fn build_request(
         return Err("incomplete_text_projection");
     }
     let document = std::str::from_utf8(document).map_err(|_| UNSUPPORTED)?;
+    // A number that keeps its lexeme deserializes as a map, so the visitor cannot tell it from an object.
+    if !opens_object(document.as_bytes()) {
+        return Err(UNSUPPORTED);
+    }
     if json::exceeds_max_depth(document.as_bytes(), json::MAX_JSON_DEPTH) {
         return Err(UNSUPPORTED);
     }
     let last = read(document, None, 0..=0)?.ok_or("missing_user_request")?;
     // Skip request buffer allocation for ineligible candidate sets while still checking byte bounds and errors.
-    let mut storage = if eligible {
+    let mut storage = SecureVec::new();
+    let sink = if eligible {
         let room = (document.len() + tail.len()).min(cfg.max_input_bytes);
-        Some(SecureVec::with_capacity(room).map_err(|_| "request_allocation_failed")?)
+        storage = SecureVec::with_capacity(room).map_err(|_| "request_allocation_failed")?;
+        RequestSink::Buffer(&mut storage)
     } else {
-        None
+        RequestSink::Count
     };
     let mut writer = OutWriter {
-        sink: match storage.as_mut() {
-            Some(buf) => RequestSink::Buffer(buf),
-            None => RequestSink::Count,
-        },
+        sink,
         len: 0,
         limit: cfg.max_input_bytes,
     };
@@ -578,7 +594,7 @@ pub(crate) fn request(
     tail: &[u8],
 ) -> Result<SecureVec, &'static str> {
     let view = Seen::read(view, None)?;
-    build_request(&view, cfg, tail, true).map(|req| req.unwrap_or_default())
+    build_request(&view, cfg, tail, true)
 }
 
 /// Single pre-dispatch pass: validates projection and candidates while preserving abstention precedence.
@@ -588,17 +604,10 @@ pub(crate) fn prepare(
     tail: &[u8],
 ) -> Result<SecureVec, &'static str> {
     let seen = Seen::read(view, Some(cfg))?;
-    let eligible = matches!(seen.candidates, Ok(true))
-        && seen.candidate_count >= 2
-        && seen.distinct_tier_masks;
-    let request = build_request(&seen, cfg, tail, eligible)?;
-    if !seen.candidates? {
-        return Err("no_candidates_match_any_tier");
-    }
-    if seen.candidate_count < 2 || !seen.distinct_tier_masks {
-        return Err("uniform_candidate_tiers");
-    }
-    request.ok_or("uniform_candidate_tiers")
+    let eligibility = seen.eligibility();
+    // A request error takes precedence over an ineligible candidate set.
+    let request = build_request(&seen, cfg, tail, eligibility.is_ok())?;
+    eligibility.map(|()| request)
 }
 
 fn supported(version: u32, source: &str, schema: &str) -> bool {
@@ -749,7 +758,7 @@ fn unparsed(bytes: &[u8]) -> &'static str {
 }
 
 pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'static str> {
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+    if !opens_object(bytes) {
         return Err("malformed_result");
     }
     let value: Classification<'_> = json::parse(bytes).map_err(|_| unparsed(bytes))?;
@@ -770,9 +779,7 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         if invalid
             || probabilities.len() != cfg.tiers.len()
             || cfg.tiers.iter().any(|t| find(&t.label).is_err())
-            || probabilities
-                .iter()
-                .any(|(_, p)| !p.is_finite() || !(0.0..=1.0).contains(p))
+            || probabilities.iter().any(|(_, p)| !(0.0..=1.0).contains(p))
         {
             return Err("invalid_probability_schema");
         }
@@ -791,7 +798,7 @@ pub(crate) fn classify<'c>(bytes: &[u8], cfg: &'c Config) -> Result<&'c Tier, &'
         }
     }
     match value.confidence {
-        Some(c) if !c.is_finite() || !(0.0..=1.0).contains(&c) => Err("invalid_confidence"),
+        Some(c) if !(0.0..=1.0).contains(&c) => Err("invalid_confidence"),
         Some(c) if c < cfg.min_confidence => Err("low_confidence"),
         None if matches!(cfg.missing_confidence, MissingConfidence::Abstain) => {
             Err("missing_confidence")

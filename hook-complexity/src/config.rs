@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::routing::{string, MIN_MESSAGES_BYTES};
+use crate::routing::{opens_object, string, MIN_MESSAGES_BYTES};
 use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::typed::Full;
 use serde::de::{self, MapAccess, Visitor};
@@ -190,7 +190,7 @@ fn input_limit() -> usize {
 impl Config {
     /// Parses and validates settings and pre-serializes the fixed child request tail.
     pub fn parse(settings: &[u8]) -> Result<(Self, Vec<u8>), String> {
-        if settings.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        if !opens_object(settings) {
             return Err("complexity settings: the settings must be a JSON object".into());
         }
         let mut cfg: Self =
