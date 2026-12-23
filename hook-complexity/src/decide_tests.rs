@@ -487,6 +487,22 @@ fn admitted_decision_reads_the_view_once_before_dispatch_and_preserves_precedenc
 }
 
 #[test]
+fn a_candidate_in_two_tiers_still_differs_from_one_in_a_single_tier() {
+    let overlapping = r#"{"classifier_model":"classifier","previous_messages":1,"tiers":[{"label":"easy","description":"simple","candidates":["small","large"]},{"label":"hard","description":"complex","candidates":["large"]}]}"#;
+    let hard = Scripted::answering(&EASY.replace("easy", "hard"));
+    let answer = run_with(overlapping, &hard, standard().as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(order_of(&answer), Some(vec![2]), "hard: only the large one");
+    assert_eq!(hard.asked.lock().unwrap().len(), 1);
+
+    let easy = Scripted::answering(EASY);
+    let answer = run_with(overlapping, &easy, standard().as_slice());
+    assert_eq!(answer.abstained, None);
+    assert_eq!(order_of(&answer), Some(vec![9, 2]), "easy: both");
+    assert_eq!(easy.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn uniform_and_single_candidate_views_skip_billable_classifier_dispatch() {
     let doc = conversation(&[("user", "latest")]);
     for candidates in [

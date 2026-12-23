@@ -835,16 +835,49 @@ fn a_label_names_a_tier_only_when_it_matches_exactly() {
 }
 
 #[test]
-fn deeply_nested_request_document_abstains_without_recursing() {
+fn a_request_document_is_read_at_the_depth_limit_and_refused_one_level_past_it() {
+    use busbar_plugin_sdk::json::MAX_JSON_DEPTH;
+
     let cfg = cfg();
-    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
-    let document = format!(
-        r#"{{"messages":[{{"role":"user","content":"hi"}}],"x":{}{}}}"#,
-        "[".repeat(depth),
-        "]".repeat(depth)
+    let nested = |depth: usize| {
+        // The document object is the first level.
+        let arrays = depth - 1;
+        let document = format!(
+            r#"{{"messages":[{{"role":"user","content":"hi"}}],"x":{}{}}}"#,
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        );
+        payload(&view(0, true, Some(&document), &[]), &cfg)
+    };
+    let plain = conversation(&[("user", "hi")]);
+    let want = payload(&view(0, true, Some(&plain), &[]), &cfg).unwrap();
+    assert_eq!(nested(MAX_JSON_DEPTH), Ok(want));
+    assert_eq!(
+        nested(MAX_JSON_DEPTH + 1),
+        Err("unsupported_message_projection")
     );
-    let bytes = view(0, true, Some(&document), &[]);
-    assert_eq!(payload(&bytes, &cfg), Err("unsupported_message_projection"));
+}
+
+#[test]
+fn a_number_beyond_the_f64_range_is_a_malformed_result_not_a_range_error() {
+    let cfg = cfg();
+    let probabilities = |easy: &str| {
+        choice_with_probabilities(&format!(r#"{{"easy":{easy},"hard":0}}"#)).into_bytes()
+    };
+    for (result, expected) in [
+        (answer("1e300"), "invalid_confidence"),
+        (answer("1e400"), "malformed_result"),
+        (answer("-1e400"), "malformed_result"),
+        (probabilities("1e300"), "invalid_probability_schema"),
+        (probabilities("1e400"), "malformed_result"),
+    ] {
+        assert_eq!(
+            classify(&result, &cfg).err(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&result)
+        );
+    }
 }
 
 #[test]

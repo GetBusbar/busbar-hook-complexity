@@ -106,6 +106,40 @@ fn settings_this_plugin_does_not_know_are_refused_not_ignored() {
 }
 
 #[test]
+fn unknown_and_repeated_keys_inside_a_tier_are_refused() {
+    let tier =
+        r#"{"label":"easy","description":"simple","examples":["hi"],"candidates":["small"]}"#;
+    let settings = |key: &str| {
+        let extended = tier.replacen('}', &format!(",{key}}}"), 1);
+        GOOD.replacen(
+            r#"{"label":"easy","description":"simple","candidates":["small"]}"#,
+            &extended,
+            1,
+        )
+    };
+    let Err(text) = Config::parse(settings(r#""exampels":["hi"]"#).as_bytes()) else {
+        panic!("an unknown tier key must be refused");
+    };
+    assert!(text.contains("unknown field `exampels`"), "{text:?}");
+    // Each repeats a key with the valid value it already has, so only the repetition can refuse it.
+    for repeated in [
+        r#""label":"easy""#,
+        r#""description":"simple""#,
+        r#""examples":["hi"]"#,
+        r#""candidates":["small"]"#,
+    ] {
+        assert!(tier.contains(repeated), "{repeated}");
+        assert!(refused(&settings(repeated)), "{repeated}");
+    }
+    let unrepeated = GOOD.replacen(
+        r#"{"label":"easy","description":"simple","candidates":["small"]}"#,
+        tier,
+        1,
+    );
+    assert!(!refused(&unrepeated));
+}
+
+#[test]
 fn settings_data_errors_keep_supplied_values_out_of_diagnostics() {
     let sentinel = "sample-setting-text";
     for field in [
